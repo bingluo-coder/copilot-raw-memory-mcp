@@ -123,7 +123,7 @@ def file_sha256(path: Path) -> str:
 class TestRawMemorySuite(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.src_db = self.root / "session-store.db"
         self.cache_dir = self.root / "cache"
         self.cache_dir.mkdir(parents=True, exist_ok=True)

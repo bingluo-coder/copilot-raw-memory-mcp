@@ -68,6 +68,7 @@ def iter_repo_files(repo_root: Path = REPO_ROOT) -> list[Path]:
     AND all untracked non-ignored files, falling back to recursive scan outside git.
     Never skips .db/.sqlite*/sidecar/.env/config.json files so leaks fail the audit.
     """
+    repo_root = repo_root.resolve()
     if (repo_root / ".git").exists():
         try:
             proc_tracked = subprocess.run(
@@ -118,6 +119,7 @@ def iter_repo_files(repo_root: Path = REPO_ROOT) -> list[Path]:
 
 
 def audit(repo_root: Path = REPO_ROOT, *, check_consistency: bool = True) -> list[str]:
+    repo_root = repo_root.resolve()
     issues: list[str] = []
 
     for path in iter_repo_files(repo_root):
