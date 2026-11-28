@@ -33,6 +33,7 @@ SKILL_NAME = "raw-memory-recall"
 RUNTIME_FILES = (
     "server.py",
     "indexer.py",
+    "sources.py",
     "retriever.py",
     "sanitizer.py",
     "config.py",
@@ -195,14 +196,23 @@ def _build_server_entry(
     server_script: Path,
     cache_dir: Path,
     config_path: Path | None,
+    *,
+    sources_spec: str | None = None,
+    existing_entry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    env: dict[str, str] = {
-        "PYTHONUTF8": "1",
-        "PYTHONIOENCODING": "utf-8",
-        "RAW_MEMORY_CACHE_DIR": str(cache_dir),
-    }
+    env: dict[str, str] = {}
+    # Preserve existing custom RAW_MEMORY_* env vars when upgrading an existing registration
+    if isinstance(existing_entry, dict) and isinstance(existing_entry.get("env"), dict):
+        for k, v in existing_entry["env"].items():
+            if isinstance(k, str) and isinstance(v, str):
+                env[k] = v
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["RAW_MEMORY_CACHE_DIR"] = str(cache_dir)
     if config_path is not None:
         env["RAW_MEMORY_CONFIG"] = str(config_path)
+    if sources_spec is not None:
+        env["RAW_MEMORY_SOURCES"] = sources_spec
     return {
         "type": "local",
         "command": python_exe,
@@ -210,6 +220,23 @@ def _build_server_entry(
         "env": env,
         "tools": ["*"],
     }
+
+
+def _detect_optional_local_sources() -> list[str]:
+    """Read-only probe for optional local stores (informational hint only; never auto-enables)."""
+    sys.path.insert(0, str(REPO_ROOT))
+    import config as cfg_mod
+
+    detected: list[str] = []
+    if cfg_mod.default_opencode_db_path().is_file():
+        detected.append("opencode")
+    if any(p.is_dir() for p in cfg_mod.default_vscode_user_dirs()):
+        detected.append("vscode-copilot")
+    if cfg_mod.default_codex_sessions_dir().is_dir():
+        detected.append("codex")
+    if cfg_mod.default_claude_projects_dir().is_dir():
+        detected.append("claude-code")
+    return detected
 
 
 def _copy_runtime_files(dest_dir: Path, *, dry_run: bool) -> list[Path]:
@@ -290,6 +317,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=sys.executable,
         help="Python executable path to write into mcp-config.json (default: current interpreter).",
     )
+    parser.add_argument(
+        "--sources",
+        default=None,
+        help=(
+            "Optional comma-separated local sources to wire into RAW_MEMORY_SOURCES "
+            "(e.g. 'copilot-cli,opencode,vscode-copilot,codex' or 'copilot-cli,opencode:auto'). "
+            "Defaults to copilot-cli only (or preserves existing RAW_MEMORY_SOURCES on upgrade)."
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -350,6 +386,14 @@ def run_install(args: argparse.Namespace) -> int:
 
     _validate_python_executable(str(args.python_exe))
 
+    sources_spec: str | None = None
+    if args.sources is not None:
+        sys.path.insert(0, str(REPO_ROOT))
+        import config as cfg_mod
+
+        cfg_mod._parse_sources_env_modes(args.sources)
+        sources_spec = args.sources.strip()
+
     if args.copy:
         copied = _copy_runtime_files(install_dir, dry_run=args.dry_run)
         server_script = install_dir / "server.py"
@@ -362,20 +406,29 @@ def run_install(args: argparse.Namespace) -> int:
         if not server_script.is_file():
             raise FileNotFoundError(f"server.py not found at {server_script}")
 
-    entry = _build_server_entry(
-        python_exe=str(args.python_exe),
-        server_script=server_script,
-        cache_dir=cache_dir,
-        config_path=config_path,
-    )
-
     if args.dry_run:
-        _load_mcp_config_bytes(mcp_config_path)
+        existing_data, _ = _load_mcp_config_bytes(mcp_config_path)
+        entry = _build_server_entry(
+            python_exe=str(args.python_exe),
+            server_script=server_script,
+            cache_dir=cache_dir,
+            config_path=config_path,
+            sources_spec=sources_spec,
+            existing_entry=existing_data["mcpServers"].get(SERVER_KEY),
+        )
         print(f"{prefix}Would register '{SERVER_KEY}' in {mcp_config_path}:")
         print(json.dumps({SERVER_KEY: entry}, indent=2, ensure_ascii=False))
     else:
         with _advisory_file_lock(mcp_config_path):
             data, orig_bytes = _load_mcp_config_bytes(mcp_config_path)
+            entry = _build_server_entry(
+                python_exe=str(args.python_exe),
+                server_script=server_script,
+                cache_dir=cache_dir,
+                config_path=config_path,
+                sources_spec=sources_spec,
+                existing_entry=data["mcpServers"].get(SERVER_KEY),
+            )
             if orig_bytes is not None:
                 backup = _backup_bytes(mcp_config_path, orig_bytes)
                 print(f"Backed up existing MCP config to: {backup}")
@@ -409,6 +462,14 @@ def run_install(args: argparse.Namespace) -> int:
                 f"Note: RAW_MEMORY_CONFIG points to {config_path} (not created yet; "
                 f"copy config.example.json there to customize settings)."
             )
+        if sources_spec is None:
+            detected = _detect_optional_local_sources()
+            if detected:
+                opt_list = ",".join(["copilot-cli", *detected])
+                print(
+                    f"Info: detected additional local stores ({', '.join(detected)}); "
+                    f"left disabled by default. To opt in, re-run with: --sources {opt_list}"
+                )
         print("\nNext steps:")
         print("  1. Restart GitHub Copilot / open a new Copilot session.")
         print("  2. Verify with the `raw_memory_stats` MCP tool.")

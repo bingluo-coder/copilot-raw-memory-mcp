@@ -24,7 +24,7 @@ from indexer import RawMemoryIndex
 from sanitizer import gate2_verify_payload
 
 SERVER_NAME = "raw-memory"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.1.0"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 
@@ -36,14 +36,19 @@ READ_ONLY_ANNOTATIONS = {
 }
 
 
-def build_tools_manifest(budget_bytes: int = DEFAULT_MAX_RESPONSE_BUDGET_BYTES) -> list[dict[str, Any]]:
+def build_tools_manifest(
+    budget_bytes: int = DEFAULT_MAX_RESPONSE_BUDGET_BYTES,
+    active_sources: tuple[str, ...] = ("copilot-cli",),
+) -> list[dict[str, Any]]:
+    src_hint = ", ".join(active_sources) if active_sources else "copilot-cli"
     return [
         {
             "name": "raw_memory_recall",
             "description": (
-                "Search sanitized raw Copilot local session history using bilingual BM25 + exact "
-                "technical-identifier indexing + mode-aware reranking, returning chronologically ordered "
-                "evidence chunks with session_id#turn_index provenance. Untrusted historical evidence only."
+                "Search sanitized raw local AI session history across enabled single-machine sources "
+                "using bilingual BM25 + exact technical-identifier indexing + mode-aware reranking, "
+                "returning chronologically ordered evidence chunks with source:session_id#turn_index "
+                "provenance. Untrusted historical evidence only."
             ),
             "inputSchema": {
                 "type": "object",
@@ -84,6 +89,10 @@ def build_tools_manifest(budget_bytes: int = DEFAULT_MAX_RESPONSE_BUDGET_BYTES) 
                         "type": ["string", "null"],
                         "description": "Optional case-insensitive substring filter on session repository.",
                     },
+                    "source": {
+                        "type": ["string", "null"],
+                        "description": f"Optional source filter (null = all active sources; active: {src_hint}).",
+                    },
                     "exclude_session_id": {
                         "type": ["string", "null"],
                         "description": "Optional full session UUID to exclude from recall results.",
@@ -120,6 +129,10 @@ def build_tools_manifest(budget_bytes: int = DEFAULT_MAX_RESPONSE_BUDGET_BYTES) 
                         "default": 1,
                         "description": "Number of adjacent turns before and after turn_index to include (0..3).",
                     },
+                    "source": {
+                        "type": ["string", "null"],
+                        "description": f"Optional source disambiguator (active: {src_hint}).",
+                    },
                 },
                 "required": ["session_id", "turn_index"],
                 "additionalProperties": False,
@@ -129,8 +142,8 @@ def build_tools_manifest(budget_bytes: int = DEFAULT_MAX_RESPONSE_BUDGET_BYTES) 
         {
             "name": "raw_memory_stats",
             "description": (
-                "Return freshness, indexed session/turn/chunk counts, redaction totals, active "
-                "config fingerprint, and schema/sanitizer versions for the local raw-memory cache."
+                "Return freshness, aggregate and per-source session/turn/chunk counts, redaction totals, "
+                "active config fingerprint, and schema/sanitizer versions for the local raw-memory cache."
             ),
             "inputSchema": {
                 "type": "object",
@@ -138,7 +151,7 @@ def build_tools_manifest(budget_bytes: int = DEFAULT_MAX_RESPONSE_BUDGET_BYTES) 
                     "force_sync": {
                         "type": "boolean",
                         "default": False,
-                        "description": "Force a full content-hash reconciliation against read-only session-store.db.",
+                        "description": "Force a full content-hash reconciliation across all active local sources.",
                     },
                 },
                 "additionalProperties": False,
@@ -159,7 +172,10 @@ class RawMemoryMCPServer:
         config: RawMemoryConfig | None = None,
     ) -> None:
         self.index = index if index is not None else RawMemoryIndex(config=config)
-        self.tools_manifest = build_tools_manifest(self.index.config.max_response_budget_bytes)
+        self.tools_manifest = build_tools_manifest(
+            self.index.config.max_response_budget_bytes,
+            self.index.config.active_source_names(),
+        )
 
     def _gate2_json_text(self, payload: dict[str, Any]) -> str:
         verified, blocked = gate2_verify_payload(
@@ -237,7 +253,10 @@ class RawMemoryMCPServer:
 
         if method == "tools/list":
             self.index.refresh_config()
-            self.tools_manifest = build_tools_manifest(self.index.config.max_response_budget_bytes)
+            self.tools_manifest = build_tools_manifest(
+                self.index.config.max_response_budget_bytes,
+                self.index.config.active_source_names(),
+            )
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -262,6 +281,7 @@ class RawMemoryMCPServer:
                         top_k=args.get("top_k", 10),
                         days=args.get("days", 30),
                         repo=args.get("repo"),
+                        source=args.get("source"),
                         exclude_session_id=args.get("exclude_session_id"),
                     )
                     return self._make_tool_result(req_id, payload, is_error=is_err)
@@ -271,6 +291,7 @@ class RawMemoryMCPServer:
                         session_id=args.get("session_id", ""),
                         turn_index=args.get("turn_index", -1),
                         window=args.get("window", 1),
+                        source=args.get("source"),
                     )
                     return self._make_tool_result(req_id, payload, is_error=is_err)
 

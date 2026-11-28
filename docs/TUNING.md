@@ -45,19 +45,32 @@ These knobs require no config edits and can be varied per call:
 | `raw_memory_recall` | `top_k` | `10` | `1..25` | Lower (`5..8`) for tight context windows; higher (`15..20`) for multi-hop investigations across sessions. |
 | `raw_memory_recall` | `days` | `30` | `0..3650` | Set `0` to search all indexed history; `7` or `14` to focus on recent sprints. |
 | `raw_memory_recall` | `repo` | `null` | substring | Case-insensitive substring filter on session repository (e.g. `"my-service"`). |
+| `raw_memory_recall` | `source` | `null` | active source name | Restrict search to one enabled local source (`"copilot-cli"`, `"opencode"`, `"vscode-copilot"`, `"codex"`, `"claude-code"`, or `"copilot-extra:<alias>"`). Unknown/disabled names fail with `invalid_argument`. |
 | `raw_memory_recall` | `exclude_session_id` | `null` | UUID string | Exclude the current session when checking prior decisions. |
 | `raw_memory_get_turn` | `window` | `1` | `0..3` | Number of adjacent turns before and after `turn_index` to include. |
-| `raw_memory_stats` | `force_sync` | `false` | boolean | Force an immediate full content-hash reconciliation against `session-store.db`. |
+| `raw_memory_get_turn` | `source` | `null` | active source name | Disambiguate when a session ID or prefix matches sessions in multiple sources. |
+| `raw_memory_stats` | `force_sync` | `false` | boolean | Force an immediate full content-hash reconciliation across all active sources. |
 
 ---
 
-## 3. Paths & Config Discovery
+## 3. Single-Machine Multi-Source & Path Configuration
 
-| Environment Variable | Default | Purpose |
-| --- | --- | --- |
-| `RAW_MEMORY_SOURCE_DB` | `~/.copilot/session-store.db` | Read-only SQLite source database (`?mode=ro` + `PRAGMA query_only = ON`). |
-| `RAW_MEMORY_CACHE_DIR` | `~/.copilot/raw-memory/cache` | Directory holding rebuildable `raw_memory_index_v1.db` + WAL/SHM sidecars. |
-| `RAW_MEMORY_CONFIG` | `~/.copilot/raw-memory/config.json` | Optional JSON file supplying persistent configuration overrides. |
+To preserve privacy on upgrades, only **`copilot-cli`** is enabled by default. Additional single-machine adapters default to `"disabled"` and are opted into via `config.json`, `RAW_MEMORY_SOURCES`, or `python install.py --sources ...`.
+
+| JSON Key | Environment Variable | Default | Auto-Rebuilds? | Purpose |
+| --- | --- | --- | --- | --- |
+| `sources.<name>.mode` | `RAW_MEMORY_SOURCES` (e.g. `copilot-cli,opencode,vscode-copilot:auto,codex`) | `copilot-cli`: `"enabled"`; others: `"disabled"` | **Yes** | Per-source mode (`"enabled"`, `"auto"`, or `"disabled"`). Disabling a source prunes its cached rows cleanly. |
+| `sources.copilot-cli.path` | `RAW_MEMORY_SOURCE_DB` | `~/.copilot/session-store.db` | **Yes** | Read-only Copilot CLI/App SQLite store. (Specifying conflicting top-level `source_db` and `sources.copilot-cli.path` raises `config_error`.) |
+| `sources.opencode.path` | `RAW_MEMORY_OPENCODE_DB` | `~/.local/share/opencode/opencode.db` | **Yes** | Read-only OpenCode SQLite DB (queries only `session`, `project`, `workspace`, `message`, `part`; never credential/account tables). |
+| `sources.opencode.include_reasoning` | `RAW_MEMORY_OPENCODE_INCLUDE_REASONING` | `false` | **Yes** | Include OpenCode `reasoning` parts alongside `text` parts. |
+| `sources.opencode.include_synthetic` | `RAW_MEMORY_OPENCODE_INCLUDE_SYNTHETIC` | `false` | **Yes** | Include OpenCode `synthetic: true` injected parts (excluded by default). |
+| `sources.vscode-copilot.paths` | `RAW_MEMORY_VSCODE_DIRS` (OS path-sep list) | Platform VS Code & Insiders `User` dirs | **Yes** | Read-only VS Code Copilot Chat directories (`workspaceStorage/*/chatSessions/*.{json,jsonl}` + `emptyWindowChatSessions`). |
+| `sources.codex.path` | `RAW_MEMORY_CODEX_DIR` | `~/.codex/sessions` | **Yes** | Read-only OpenAI Codex CLI rollout JSONL directory (`**/rollout-*.jsonl`). |
+| `sources.claude-code.path` | `RAW_MEMORY_CLAUDE_DIR` | `~/.claude/projects` | **Yes** | Read-only Claude Code JSONL directory (`**/*.jsonl`). |
+| `extra_copilot_dbs` | *(JSON object only)* | `{}` | **Yes** | Map `{"alias": "/local/path/to/store.db"}` exposing extra local Copilot DBs as `copilot-extra:<alias>`. |
+| `max_session_file_mb` | `RAW_MEMORY_MAX_SESSION_FILE_MB` | `50` (`1..500`) | **Yes** | Hard byte ceiling for any single JSON/JSONL session file read by file adapters. |
+| *(cache dir)* | `RAW_MEMORY_CACHE_DIR` | `~/.copilot/raw-memory/cache` | N/A | Directory holding rebuildable `raw_memory_index_v2.db` + WAL/SHM sidecars. |
+| *(config file)* | `RAW_MEMORY_CONFIG` | `~/.copilot/raw-memory/config.json` | N/A | Optional JSON file supplying persistent configuration overrides (tracked via `.policy_latch` when default config is active). |
 
 ---
 
@@ -196,5 +209,21 @@ Preserve your favorite public documentation domains while scrubbing internal `.c
     "devhandle",
     "opsadmin"
   ]
+}
+```
+
+### Recipe 6: Single-Machine Multi-Source Recall (Copilot + OpenCode + VS Code + Codex)
+Enable all local AI coding stores on your workstation with `"auto"` (or `"enabled"` for stores you always expect to exist) while keeping OpenCode reasoning/synthetic noise excluded:
+
+```json
+{
+  "sources": {
+    "copilot-cli":    { "mode": "enabled" },
+    "opencode":       { "mode": "auto", "include_reasoning": false, "include_synthetic": false },
+    "vscode-copilot": { "mode": "auto" },
+    "codex":          { "mode": "auto" },
+    "claude-code":    { "mode": "disabled" }
+  },
+  "max_session_file_mb": 50
 }
 ```

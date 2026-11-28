@@ -202,8 +202,9 @@ class TestRawMemorySuite(unittest.TestCase):
         })
         st_payload = json.loads(st_resp["result"]["content"][0]["text"])
         self.assertNotIn("index_path", st_payload)
-        self.assertEqual(st_payload["index_filename"], "raw_memory_index_v1.db")
+        self.assertEqual(st_payload["index_filename"], "raw_memory_index_v2.db")
         self.assertEqual(len(st_payload["config_fingerprint"]), 16)
+        self.assertIn("sources", st_payload)
         self.assertNotIn(str(self.cache_dir), json.dumps(st_payload))
 
         # Gate 1 forced block: simulate verify_clean rejecting user_message while assistant_response is clean
@@ -431,15 +432,17 @@ class TestRawMemorySuite(unittest.TestCase):
 
         b_started = threading.Event()
         release_b = threading.Event()
-        orig_read = idx_b._read_source_snapshot
+        import sources as src_mod
 
-        def slow_b_read(*args, **kwargs):
+        orig_read = src_mod.CopilotCliAdapter.read_snapshot
+
+        def slow_b_read(self_adapter, *args, **kwargs):
             b_started.set()
             release_b.wait(timeout=5.0)
-            return orig_read(*args, **kwargs)
+            return orig_read(self_adapter, *args, **kwargs)
 
         def run_b():
-            with mock.patch.object(idx_b, "_read_source_snapshot", side_effect=slow_b_read):
+            with mock.patch.object(src_mod.CopilotCliAdapter, "read_snapshot", new=slow_b_read):
                 idx_b.sync(force_sync=True)
 
         def run_a():
@@ -1238,7 +1241,7 @@ class TestRawMemorySuite(unittest.TestCase):
             self.assertEqual(blk, 1, f"Gate 2 failed to block {expected_rule}: {injected}")
             self.assertIn(f"[REDACTED_OUTPUT_BLOCKED:{expected_rule}]", verified["text"])
 
-        # 3. If source_db is removed so a fresh process cannot verify personal_domains_sha256, ALL 3 tools fail closed!
+        # 3. If source_db is removed so a fresh process cannot sync or verify personal_domains_sha256, ALL 3 tools fail closed!
         special_src.unlink()
         unverified_idx = indexer.RawMemoryIndex(special_src, self.cache_dir)
         for payload, is_err in (
@@ -1247,7 +1250,7 @@ class TestRawMemorySuite(unittest.TestCase):
             unverified_idx.stats(force_sync=False),
         ):
             self.assertTrue(is_err)
-            self.assertEqual(payload["status"], "reindex_required")
+            self.assertIn(payload["status"], ("sync_incomplete", "reindex_required"))
             self.assertEqual(payload.get("chunks", []), [])
             self.assertEqual(payload.get("turns", []), [])
             self.assertNotIn("turn_count", payload)
@@ -1374,7 +1377,7 @@ class TestRawMemorySuite(unittest.TestCase):
                 st_sw = idx_sw.sync(force_sync=True)
             self.assertEqual(st_sw, "full_rebuild")
             self.assertEqual(idx_sw.cache_dir.resolve(), cache_new.resolve())
-            self.assertTrue((cache_new / "raw_memory_index_v1.db").is_file())
+            self.assertTrue((cache_new / "raw_memory_index_v2.db").is_file())
 
         # 3. Real git repo audit catches `git add -f foo.sqlite3-wal` while allowing untracked gitignored local DB
         sys.path.insert(0, str(REPO_ROOT / "scripts"))

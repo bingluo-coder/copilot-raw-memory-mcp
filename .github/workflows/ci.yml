@@ -36,7 +36,12 @@ jobs:
       - name: Verify SQLite FTS5 support
         run: python -c "import sqlite3; c=sqlite3.connect(':memory:'); c.execute('CREATE VIRTUAL TABLE t USING fts5(x)'); print('SQLite FTS5 OK')"
 
-      - name: Run unit test suite
+      - name: Run adapter unit tests
+        env:
+          PYTHONUTF8: "1"
+        run: python -m unittest discover -s tests -p "test_sources.py" -v
+
+      - name: Run core unit test suite
         env:
           PYTHONUTF8: "1"
         run: python -m unittest discover -s tests -p "test_raw_memory.py" -v
@@ -67,7 +72,12 @@ jobs:
       - name: Verify SQLite FTS5 support
         run: python -c "import sqlite3; c=sqlite3.connect(':memory:'); c.execute('CREATE VIRTUAL TABLE t USING fts5(x)'); print('SQLite FTS5 OK')"
 
-      - name: Run unit test suite
+      - name: Run adapter unit tests
+        env:
+          PYTHONUTF8: "1"
+        run: python -m unittest discover -s tests -p "test_sources.py" -v
+
+      - name: Run core unit test suite
         env:
           PYTHONUTF8: "1"
         run: python -m unittest discover -s tests -p "test_raw_memory.py" -v

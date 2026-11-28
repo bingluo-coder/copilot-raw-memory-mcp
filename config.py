@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Validated, clamped configuration loader for copilot-raw-memory-mcp.
+Validated, clamped configuration loader for copilot-raw-memory-mcp (v1.1 multi-source).
 
 Precedence (highest to lowest):
   1. Explicit constructor/function overrides (used in tests or programmatic callers)
   2. Environment variables (RAW_MEMORY_*)
   3. Optional JSON config file (RAW_MEMORY_CONFIG or ~/.copilot/raw-memory/config.json)
-  4. Built-in defaults
+  4. Built-in defaults (copilot-cli enabled; additional local adapters opt-in disabled)
 
 Zero external dependencies; pure Python 3.10+ stdlib.
 """
@@ -32,6 +32,7 @@ DEFAULT_MAX_CHUNK_CHARS = 1250
 DEFAULT_CHUNK_OVERLAP_CHARS = 220
 DEFAULT_CJK_UNIT_CHARS = 6
 DEFAULT_MAX_TURN_FIELD_CHARS = 6000
+DEFAULT_MAX_SESSION_FILE_MB = 50
 
 DEFAULT_MODE_WEIGHTS: dict[str, tuple[float, float, float, float]] = {
     # (bm25_w, lex_w, tech_w, recency_w)
@@ -47,7 +48,16 @@ DEFAULT_MAX_RESPONSE_BUDGET_BYTES = 28000
 
 DEFAULT_LAB_DOMAIN_MARKER = "lab"
 
+BUILTIN_SOURCE_NAMES: tuple[str, ...] = (
+    "copilot-cli",
+    "opencode",
+    "vscode-copilot",
+    "codex",
+    "claude-code",
+)
+VALID_SOURCE_MODES = frozenset({"enabled", "auto", "disabled"})
 _RE_DOMAIN_MARKER = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
+_RE_EXTRA_ALIAS = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
 
 
 class ConfigError(ValueError):
@@ -58,12 +68,112 @@ def default_source_db_path() -> Path:
     return Path.home() / ".copilot" / "session-store.db"
 
 
+def default_opencode_db_path() -> Path:
+    return Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+
+
+def default_vscode_user_dirs(env: Mapping[str, str] | None = None) -> tuple[Path, ...]:
+    environ = os.environ if env is None else env
+    if os.name == "nt":
+        appdata = environ.get("APPDATA")
+        base = Path(appdata) if appdata else (Path.home() / "AppData" / "Roaming")
+        return (base / "Code" / "User", base / "Code - Insiders" / "User")
+    if sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+        return (base / "Code" / "User", base / "Code - Insiders" / "User")
+    base = Path.home() / ".config"
+    return (base / "Code" / "User", base / "Code - Insiders" / "User")
+
+
+def default_codex_sessions_dir() -> Path:
+    return Path.home() / ".codex" / "sessions"
+
+
+def default_claude_projects_dir() -> Path:
+    return Path.home() / ".claude" / "projects"
+
+
 def default_cache_dir_path() -> Path:
     return Path.home() / ".copilot" / "raw-memory" / "cache"
 
 
 def default_config_file_path() -> Path:
     return Path.home() / ".copilot" / "raw-memory" / "config.json"
+
+
+def default_policy_latch_path() -> Path:
+    """Independent active-policy latch stored beside the default config.json."""
+    return default_config_file_path().with_name(".policy_latch")
+
+
+def write_policy_latch(latch_path: Path | None = None) -> None:
+    """Record active default-config latch (mode 0600 on POSIX; zero secrets or paths)."""
+    target = default_policy_latch_path() if latch_path is None else latch_path
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            return
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_BINARY"):
+            flags |= os.O_BINARY
+        fd = os.open(str(target), flags, 0o600)
+        try:
+            if os.name != "nt" and hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            os.write(fd, b"active=1\n")
+        finally:
+            os.close(fd)
+    except FileExistsError:
+        pass
+    except OSError:
+        pass
+
+
+def normalize_canonical_path_str(path: Path) -> str:
+    """Resolve symlinks when possible and normalize OS casing for canonical identity hashing."""
+    expanded = path.expanduser()
+    try:
+        resolved = expanded.resolve()
+    except OSError:
+        resolved = expanded
+    s = str(resolved)
+    if os.name == "nt":
+        if s.startswith("\\\\?\\"):
+            s = s[4:]
+        s = os.path.normcase(s)
+    return s
+
+
+def root_id_for_path(path: Path) -> str:
+    """Deterministic opaque 16-hex identifier for a configured source root."""
+    return hashlib.sha256(normalize_canonical_path_str(path).encode("utf-8")).hexdigest()[:16]
+
+
+@dataclass(frozen=True)
+class SourceSpec:
+    """Normalized configuration for one single-machine local session source."""
+
+    name: str
+    mode: str = "disabled"  # "enabled" | "auto" | "disabled"
+    path_origin: str = "default"  # "default" | "explicit"
+    configured_roots: tuple[Path, ...] = ()
+    include_reasoning: bool = False
+    include_synthetic: bool = False
+
+    def canonical_roots(self) -> tuple[str, ...]:
+        return tuple(normalize_canonical_path_str(p) for p in self.configured_roots)
+
+    def identity_descriptor(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "mode": self.mode,
+            "path_origin": self.path_origin,
+            "configured_roots": list(self.canonical_roots()),
+        }
+
+    def identity_sha256(self) -> str:
+        canonical = json.dumps(self.identity_descriptor(), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _clamp_int(val: Any, default: int, lo: int, hi: int) -> int:
@@ -220,14 +330,297 @@ def _env_active_usernames(
     return tuple(names)
 
 
+def _parse_mode(raw: Any, default: str, source_name: str) -> str:
+    if raw is None:
+        return default
+    if not isinstance(raw, str):
+        raise ConfigError(f"Invalid mode for source '{source_name}'; must be enabled, auto, or disabled")
+    val = raw.strip().lower()
+    if val not in VALID_SOURCE_MODES:
+        raise ConfigError(f"Invalid mode '{val}' for source '{source_name}'; must be enabled, auto, or disabled")
+    return val
+
+
+def _parse_paths_list(raw: Any, source_name: str) -> tuple[Path, ...]:
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.split(os.pathsep) if p.strip()]
+    elif isinstance(raw, (list, tuple)):
+        parts = []
+        for item in raw:
+            if not isinstance(item, str) or not item.strip():
+                raise ConfigError(f"Invalid path entry for source '{source_name}'")
+            parts.append(item.strip())
+    else:
+        raise ConfigError(f"Paths for source '{source_name}' must be a string or list of strings")
+    if not parts:
+        raise ConfigError(f"Explicit paths for source '{source_name}' cannot be empty")
+    return tuple(Path(p).expanduser() for p in parts)
+
+
+def _parse_sources_env_modes(raw_env: str) -> dict[str, str]:
+    """
+    Parse RAW_MEMORY_SOURCES env var (e.g. 'copilot-cli,opencode,vscode-copilot:auto').
+    Built-in sources omitted from a non-empty RAW_MEMORY_SOURCES default to 'disabled'.
+    """
+    modes = {name: "disabled" for name in BUILTIN_SOURCE_NAMES}
+    tokens = [t.strip() for t in raw_env.split(",") if t.strip()]
+    if not tokens:
+        raise ConfigError("RAW_MEMORY_SOURCES cannot be empty when specified")
+    for tok in tokens:
+        if ":" in tok:
+            name_part, mode_part = tok.split(":", 1)
+            name = name_part.strip().lower()
+            mode = mode_part.strip().lower()
+        else:
+            name = tok.strip().lower()
+            mode = "enabled"
+        if name not in BUILTIN_SOURCE_NAMES:
+            raise ConfigError(f"Unknown source '{name}' in RAW_MEMORY_SOURCES")
+        if mode not in VALID_SOURCE_MODES:
+            raise ConfigError(f"Invalid mode '{mode}' for source '{name}' in RAW_MEMORY_SOURCES")
+        modes[name] = mode
+    return modes
+
+
+def _build_sources(
+    file_data: Mapping[str, Any],
+    environ: Mapping[str, str],
+    ov: Mapping[str, Any],
+) -> tuple[SourceSpec, ...]:
+    raw_file_sources = file_data.get("sources")
+    if raw_file_sources is not None and not isinstance(raw_file_sources, Mapping):
+        raise ConfigError("'sources' in configuration file must be a JSON object")
+    file_sources: Mapping[str, Any] = raw_file_sources or {}
+    for k in file_sources:
+        if k not in BUILTIN_SOURCE_NAMES:
+            raise ConfigError(f"Unknown built-in source '{k}' in config 'sources'")
+
+    ov_sources_raw = ov.get("sources")
+    ov_sources: Mapping[str, Any] = ov_sources_raw if isinstance(ov_sources_raw, Mapping) else {}
+
+    # Check conflict between legacy top-level source_db and nested sources["copilot-cli"].path in config.json
+    file_top_src_db = file_data.get("source_db")
+    file_cop_cfg = file_sources.get("copilot-cli")
+    if file_cop_cfg is not None and not isinstance(file_cop_cfg, Mapping):
+        raise ConfigError("'sources.copilot-cli' must be a JSON object")
+    file_nested_cop_path = file_cop_cfg.get("path") if isinstance(file_cop_cfg, Mapping) else None
+    if file_top_src_db and file_nested_cop_path:
+        norm_top = normalize_canonical_path_str(Path(str(file_top_src_db)))
+        norm_nest = normalize_canonical_path_str(Path(str(file_nested_cop_path)))
+        if norm_top != norm_nest:
+            raise ConfigError(
+                "Conflicting 'source_db' and 'sources.copilot-cli.path' in config file; specify only one"
+            )
+
+    # Env RAW_MEMORY_SOURCES overrides file modes for built-in sources
+    env_modes: dict[str, str] | None = None
+    if "RAW_MEMORY_SOURCES" in environ and environ["RAW_MEMORY_SOURCES"].strip():
+        env_modes = _parse_sources_env_modes(environ["RAW_MEMORY_SOURCES"])
+
+    specs: list[SourceSpec] = []
+
+    def _entry_dict(name: str) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
+        fc = file_sources.get(name)
+        if fc is not None and not isinstance(fc, Mapping):
+            raise ConfigError(f"'sources.{name}' must be a JSON object")
+        oc = ov_sources.get(name)
+        if oc is not None and not isinstance(oc, Mapping):
+            raise ConfigError(f"override 'sources.{name}' must be a mapping")
+        return (fc or {}), (oc or {})
+
+    # 1. copilot-cli (default: enabled)
+    fc, oc = _entry_dict("copilot-cli")
+    cop_default_mode = "enabled"
+    cop_mode = _parse_mode(
+        oc.get("mode") if "mode" in oc else (env_modes["copilot-cli"] if env_modes is not None else fc.get("mode")),
+        cop_default_mode,
+        "copilot-cli",
+    )
+    if ov.get("source_db") is not None:
+        cop_roots = (Path(str(ov["source_db"])).expanduser(),)
+        cop_origin = "explicit"
+    elif oc.get("path") is not None:
+        cop_roots = (Path(str(oc["path"])).expanduser(),)
+        cop_origin = "explicit"
+    elif environ.get("RAW_MEMORY_SOURCE_DB"):
+        cop_roots = (Path(environ["RAW_MEMORY_SOURCE_DB"]).expanduser(),)
+        cop_origin = "explicit"
+    elif file_nested_cop_path is not None:
+        cop_roots = (Path(str(file_nested_cop_path)).expanduser(),)
+        cop_origin = "explicit"
+    elif file_top_src_db is not None:
+        cop_roots = (Path(str(file_top_src_db)).expanduser(),)
+        cop_origin = "explicit"
+    else:
+        cop_roots = (default_source_db_path(),)
+        cop_origin = "default"
+    specs.append(SourceSpec(name="copilot-cli", mode=cop_mode, path_origin=cop_origin, configured_roots=cop_roots))
+
+    # 2. opencode (default: disabled — opt-in!)
+    fc, oc = _entry_dict("opencode")
+    oc_mode = _parse_mode(
+        oc.get("mode") if "mode" in oc else (env_modes["opencode"] if env_modes is not None else fc.get("mode")),
+        "disabled",
+        "opencode",
+    )
+    if oc.get("path") is not None:
+        oc_roots = (Path(str(oc["path"])).expanduser(),)
+        oc_origin = "explicit"
+    elif environ.get("RAW_MEMORY_OPENCODE_DB"):
+        oc_roots = (Path(environ["RAW_MEMORY_OPENCODE_DB"]).expanduser(),)
+        oc_origin = "explicit"
+    elif fc.get("path") is not None:
+        oc_roots = (Path(str(fc["path"])).expanduser(),)
+        oc_origin = "explicit"
+    else:
+        oc_roots = (default_opencode_db_path(),)
+        oc_origin = "default"
+    oc_reasoning = _parse_bool(
+        oc.get("include_reasoning")
+        if "include_reasoning" in oc
+        else (
+            environ.get("RAW_MEMORY_OPENCODE_INCLUDE_REASONING")
+            if environ.get("RAW_MEMORY_OPENCODE_INCLUDE_REASONING") not in (None, "")
+            else fc.get("include_reasoning", False)
+        ),
+        False,
+    )
+    oc_synthetic = _parse_bool(
+        oc.get("include_synthetic")
+        if "include_synthetic" in oc
+        else (
+            environ.get("RAW_MEMORY_OPENCODE_INCLUDE_SYNTHETIC")
+            if environ.get("RAW_MEMORY_OPENCODE_INCLUDE_SYNTHETIC") not in (None, "")
+            else fc.get("include_synthetic", False)
+        ),
+        False,
+    )
+    specs.append(
+        SourceSpec(
+            name="opencode",
+            mode=oc_mode,
+            path_origin=oc_origin,
+            configured_roots=oc_roots,
+            include_reasoning=oc_reasoning,
+            include_synthetic=oc_synthetic,
+        )
+    )
+
+    # 3. vscode-copilot (default: disabled — opt-in!)
+    fc, oc = _entry_dict("vscode-copilot")
+    vs_mode = _parse_mode(
+        oc.get("mode") if "mode" in oc else (env_modes["vscode-copilot"] if env_modes is not None else fc.get("mode")),
+        "disabled",
+        "vscode-copilot",
+    )
+    if oc.get("paths") is not None:
+        vs_roots = _parse_paths_list(oc["paths"], "vscode-copilot")
+        vs_origin = "explicit"
+    elif oc.get("path") is not None:
+        vs_roots = _parse_paths_list([str(oc["path"])], "vscode-copilot")
+        vs_origin = "explicit"
+    elif environ.get("RAW_MEMORY_VSCODE_DIRS"):
+        vs_roots = _parse_paths_list(environ["RAW_MEMORY_VSCODE_DIRS"], "vscode-copilot")
+        vs_origin = "explicit"
+    elif fc.get("paths") is not None:
+        vs_roots = _parse_paths_list(fc["paths"], "vscode-copilot")
+        vs_origin = "explicit"
+    elif fc.get("path") is not None:
+        vs_roots = _parse_paths_list([str(fc["path"])], "vscode-copilot")
+        vs_origin = "explicit"
+    else:
+        vs_roots = default_vscode_user_dirs(environ)
+        vs_origin = "default"
+    specs.append(SourceSpec(name="vscode-copilot", mode=vs_mode, path_origin=vs_origin, configured_roots=vs_roots))
+
+    # 4. codex (default: disabled — opt-in!)
+    fc, oc = _entry_dict("codex")
+    cx_mode = _parse_mode(
+        oc.get("mode") if "mode" in oc else (env_modes["codex"] if env_modes is not None else fc.get("mode")),
+        "disabled",
+        "codex",
+    )
+    if oc.get("path") is not None:
+        cx_roots = (Path(str(oc["path"])).expanduser(),)
+        cx_origin = "explicit"
+    elif environ.get("RAW_MEMORY_CODEX_DIR"):
+        cx_roots = (Path(environ["RAW_MEMORY_CODEX_DIR"]).expanduser(),)
+        cx_origin = "explicit"
+    elif fc.get("path") is not None:
+        cx_roots = (Path(str(fc["path"])).expanduser(),)
+        cx_origin = "explicit"
+    else:
+        cx_roots = (default_codex_sessions_dir(),)
+        cx_origin = "default"
+    specs.append(SourceSpec(name="codex", mode=cx_mode, path_origin=cx_origin, configured_roots=cx_roots))
+
+    # 5. claude-code (default: disabled — opt-in!)
+    fc, oc = _entry_dict("claude-code")
+    cl_mode = _parse_mode(
+        oc.get("mode") if "mode" in oc else (env_modes["claude-code"] if env_modes is not None else fc.get("mode")),
+        "disabled",
+        "claude-code",
+    )
+    if oc.get("path") is not None:
+        cl_roots = (Path(str(oc["path"])).expanduser(),)
+        cl_origin = "explicit"
+    elif environ.get("RAW_MEMORY_CLAUDE_DIR"):
+        cl_roots = (Path(environ["RAW_MEMORY_CLAUDE_DIR"]).expanduser(),)
+        cl_origin = "explicit"
+    elif fc.get("path") is not None:
+        cl_roots = (Path(str(fc["path"])).expanduser(),)
+        cl_origin = "explicit"
+    else:
+        cl_roots = (default_claude_projects_dir(),)
+        cl_origin = "default"
+    specs.append(SourceSpec(name="claude-code", mode=cl_mode, path_origin=cl_origin, configured_roots=cl_roots))
+
+    # 6. Optional local extra_copilot_dbs -> copilot-extra:<alias>
+    extra_dbs_raw = ov.get("extra_copilot_dbs") if "extra_copilot_dbs" in ov else file_data.get("extra_copilot_dbs")
+    if extra_dbs_raw is not None:
+        if not isinstance(extra_dbs_raw, Mapping):
+            raise ConfigError("'extra_copilot_dbs' must be a JSON object mapping alias -> local file path")
+        for alias_raw, db_path_raw in sorted(extra_dbs_raw.items()):
+            if not isinstance(alias_raw, str) or not _RE_EXTRA_ALIAS.match(alias_raw.strip().lower()):
+                raise ConfigError(f"Invalid extra_copilot_dbs alias '{alias_raw}'")
+            if not isinstance(db_path_raw, str) or not db_path_raw.strip():
+                raise ConfigError(f"Invalid path for extra_copilot_dbs alias '{alias_raw}'")
+            alias = alias_raw.strip().lower()
+            specs.append(
+                SourceSpec(
+                    name=f"copilot-extra:{alias}",
+                    mode="enabled",
+                    path_origin="explicit",
+                    configured_roots=(Path(db_path_raw.strip()).expanduser(),),
+                )
+            )
+
+    return tuple(specs)
+
+
+def _default_sources() -> tuple[SourceSpec, ...]:
+    return (
+        SourceSpec(name="copilot-cli", mode="enabled", path_origin="default", configured_roots=(default_source_db_path(),)),
+        SourceSpec(name="opencode", mode="disabled", path_origin="default", configured_roots=(default_opencode_db_path(),)),
+        SourceSpec(name="vscode-copilot", mode="disabled", path_origin="default", configured_roots=default_vscode_user_dirs()),
+        SourceSpec(name="codex", mode="disabled", path_origin="default", configured_roots=(default_codex_sessions_dir(),)),
+        SourceSpec(name="claude-code", mode="disabled", path_origin="default", configured_roots=(default_claude_projects_dir(),)),
+    )
+
+
 @dataclass(frozen=True)
 class RawMemoryConfig:
-    """Immutable validated configuration snapshot for raw-memory."""
+    """Immutable validated configuration snapshot for copilot-raw-memory-mcp."""
 
-    # Paths
+    # Paths (source_db mirrors copilot-cli root for v1.0 backward compatibility)
     source_db: Path = field(default_factory=default_source_db_path)
     cache_dir: Path = field(default_factory=default_cache_dir_path)
     config_path: Path | None = None
+    used_default_config: bool = False
+
+    # Multi-source definitions
+    sources: tuple[SourceSpec, ...] = field(default_factory=_default_sources)
+    max_session_file_mb: int = DEFAULT_MAX_SESSION_FILE_MB
 
     # Sync & lock timings
     reconcile_ttl_sec: float = DEFAULT_RECONCILE_TTL_SEC
@@ -265,12 +658,37 @@ class RawMemoryConfig:
     # Effective active OS + configured redact usernames (computed on load)
     effective_redact_users: tuple[str, ...] = ()
 
+    def active_source_specs(self) -> tuple[SourceSpec, ...]:
+        return tuple(s for s in self.sources if s.mode != "disabled")
+
+    def active_source_names(self) -> tuple[str, ...]:
+        return tuple(s.name for s in self.sources if s.mode != "disabled")
+
+    def source_spec(self, name: str) -> SourceSpec | None:
+        for s in self.sources:
+            if s.name == name:
+                return s
+        return None
+
+    def compute_sources_identity_sha256(self) -> str:
+        """
+        Compute complete canonical SHA-256 over ALL configured sources (including disabled
+        and currently absent roots), resolving symlinks fresh on every call.
+        """
+        descriptors = [s.identity_descriptor() for s in sorted(self.sources, key=lambda x: x.name)]
+        canonical = json.dumps(descriptors, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    @property
+    def sources_identity_sha256(self) -> str:
+        return self.compute_sources_identity_sha256()
+
     @property
     def config_fingerprint(self) -> str:
         """
         Deterministic SHA-256 fingerprint of all knobs that affect persisted
-        sanitized text, chunks, FTS tokens, or tech tokens.
-        Raw usernames/domains are hashed one-way and never written plaintext to index_meta.
+        sanitized text, chunks, FTS tokens, tech tokens, or adapter inclusion.
+        Raw usernames/domains/paths are hashed one-way and never stored plaintext in index_meta.
         """
         payload = {
             "max_chunk_units": self.max_chunk_units,
@@ -278,11 +696,21 @@ class RawMemoryConfig:
             "max_chunk_chars": self.max_chunk_chars,
             "chunk_overlap_chars": self.chunk_overlap_chars,
             "cjk_unit_chars": self.cjk_unit_chars,
+            "max_session_file_mb": self.max_session_file_mb,
             "extra_tech_keywords": sorted(set(k.lower() for k in self.extra_tech_keywords)),
             "effective_redact_users": sorted(set(u.lower() for u in self.effective_redact_users)),
             "extra_personal_domains": sorted(set(d.lower().strip(".") for d in self.extra_personal_domains)),
             "extra_allowed_domains": sorted(set(d.lower().strip(".") for d in self.extra_allowed_domains)),
             "lab_domain_marker": self.lab_domain_marker,
+            "sources_policy": [
+                {
+                    "name": s.name,
+                    "mode": s.mode,
+                    "include_reasoning": s.include_reasoning,
+                    "include_synthetic": s.include_synthetic,
+                }
+                for s in sorted(self.sources, key=lambda x: x.name)
+            ],
         }
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -321,24 +749,26 @@ def load_config(
 
     Fail-closed rules:
       - Absent optional default (~/.copilot/raw-memory/config.json): uses built-in defaults
-        unless `require_default_if_active=True` (previously active default config disappeared).
+        unless `require_default_if_active=True` OR the independent `.policy_latch` exists.
       - Missing explicit config_path / RAW_MEMORY_CONFIG: raises ConfigError.
       - Existing config file with invalid JSON, wrong root type, or read error: raises ConfigError.
     """
     environ = os.environ if env is None else env
     ov = dict(overrides) if overrides else {}
 
-    # Resolve config file path
+    used_default_config = False
     cfg_file_spec = ov.get("config_path") or config_path or environ.get("RAW_MEMORY_CONFIG")
     if cfg_file_spec:
         resolved_cfg_path: Path | None = Path(str(cfg_file_spec)).expanduser()
         file_data = _load_json_file(resolved_cfg_path, required=True)
     else:
         default_cfg = default_config_file_path()
+        latch_path = default_policy_latch_path()
         if default_cfg.exists():
             resolved_cfg_path = default_cfg
+            used_default_config = True
             file_data = _load_json_file(default_cfg, required=True)
-        elif require_default_if_active:
+        elif require_default_if_active or latch_path.exists():
             raise ConfigError(
                 "Previously active default config file is missing; refusing to revert to weaker defaults"
             )
@@ -355,12 +785,20 @@ def load_config(
             return file_data[key]
         return default
 
-    # Paths
-    src_raw = _pick("source_db", "RAW_MEMORY_SOURCE_DB", None)
-    source_db = Path(str(src_raw)).expanduser() if src_raw else default_source_db_path()
+    # Multi-source definitions + legacy source_db mirror
+    sources = _build_sources(file_data, environ, ov)
+    cop_spec = next(s for s in sources if s.name == "copilot-cli")
+    source_db = cop_spec.configured_roots[0]
 
     cache_raw = _pick("cache_dir", "RAW_MEMORY_CACHE_DIR", None)
     cache_dir = Path(str(cache_raw)).expanduser() if cache_raw else default_cache_dir_path()
+
+    max_session_file_mb = _clamp_int(
+        _pick("max_session_file_mb", "RAW_MEMORY_MAX_SESSION_FILE_MB"),
+        DEFAULT_MAX_SESSION_FILE_MB,
+        1,
+        500,
+    )
 
     # Sync & lock timings
     reconcile_ttl_sec = _clamp_float(
@@ -482,7 +920,7 @@ def load_config(
         False,
     )
 
-    # Redaction boundary (merge file + env for list-style extra_redact_users if env RAW_MEMORY_REDACT_USERS is set)
+    # Redaction boundary
     file_redact_users = _parse_str_list(file_data.get("extra_redact_users", ()), min_len=3, max_items=64)
     ov_redact_users = (
         _parse_str_list(ov["extra_redact_users"], min_len=3, max_items=64)
@@ -505,7 +943,6 @@ def load_config(
         lower=True,
     )
 
-    # Note: allow explicit empty string "" in env/file/overrides to disable marker discovery
     if "lab_domain_marker" in ov and ov["lab_domain_marker"] is not None:
         raw_marker: Any = ov["lab_domain_marker"]
     elif "RAW_MEMORY_LAB_DOMAIN_MARKER" in environ:
@@ -520,6 +957,9 @@ def load_config(
         source_db=source_db,
         cache_dir=cache_dir,
         config_path=resolved_cfg_path,
+        used_default_config=used_default_config,
+        sources=sources,
+        max_session_file_mb=max_session_file_mb,
         reconcile_ttl_sec=reconcile_ttl_sec,
         full_hash_reconcile_sec=full_hash_reconcile_sec,
         cache_busy_timeout_ms=cache_busy_timeout_ms,

@@ -287,7 +287,8 @@ class TestIntegrationEndToEnd(unittest.TestCase):
             self.assertIn("[REDACTED_TOKEN]", gt["turns"][0]["user_message"])
 
             # Verify cache DB was created inside isolated cache_dir (NOT in git repo root!)
-            self.assertTrue((cache_dir / "raw_memory_index_v1.db").is_file())
+            self.assertTrue((cache_dir / "raw_memory_index_v2.db").is_file())
+            self.assertFalse((REPO_ROOT / "raw_memory_index_v2.db").exists())
             self.assertFalse((REPO_ROOT / "raw_memory_index_v1.db").exists())
 
             # 3. Tune via ~/.copilot/raw-memory/config.json and verify config_fingerprint auto-rebuild
@@ -333,6 +334,161 @@ class TestIntegrationEndToEnd(unittest.TestCase):
 
     def test_e2e_copy_mode(self) -> None:
         self._run_full_lifecycle(copy_mode=True)
+
+    def test_e2e_multisource_install_stdio_and_upgrade_preservation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp).resolve()
+            copilot_dir = fake_home / ".copilot"
+            copilot_dir.mkdir(parents=True, exist_ok=True)
+            mcp_config = copilot_dir / "mcp-config.json"
+            source_db = copilot_dir / "session-store.db"
+            opencode_db = fake_home / ".local" / "share" / "opencode" / "opencode.db"
+            vscode_dir = fake_home / "vscode_user"
+            codex_dir = fake_home / ".codex" / "sessions" / "2026" / "11"
+
+            # Seed Copilot CLI store
+            sid, fake_token = _seed_source_store(source_db)
+
+            # Seed OpenCode store (with decoy credential table!)
+            opencode_db.parent.mkdir(parents=True, exist_ok=True)
+            oc = sqlite3.connect(str(opencode_db), isolation_level=None)
+            oc.executescript(
+                """
+                CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT NOT NULL, name TEXT);
+                CREATE TABLE workspace (id TEXT PRIMARY KEY, name TEXT DEFAULT '' NOT NULL, branch TEXT, directory TEXT, project_id TEXT NOT NULL);
+                CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, workspace_id TEXT, title TEXT NOT NULL, directory TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL);
+                CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+                CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+                CREATE TABLE credential (id TEXT PRIMARY KEY, label TEXT NOT NULL, value TEXT NOT NULL);
+                """
+            )
+            oc.execute("INSERT INTO credential VALUES ('c1', 'secret', 'DECOY_CREDENTIAL_MUST_NEVER_BE_READ')")
+            oc.execute("INSERT INTO project VALUES ('p1', '/tmp/oc-repo', 'oc-platform')")
+            oc.execute("INSERT INTO workspace VALUES ('w1', 'main', 'feat/multi', '/tmp/oc-repo', 'p1')")
+            oc.execute("INSERT INTO session VALUES ('oc-sess-0001', 'p1', 'w1', 'OpenCode migration', '/tmp/oc-repo', 1764310000000, 1764310100000)")
+            oc.execute("INSERT INTO message VALUES ('m1', 'oc-sess-0001', 1764310000000, 1764310000000, ?)", (json.dumps({"role": "user"}),))
+            oc.execute("INSERT INTO message VALUES ('m2', 'oc-sess-0001', 1764310050000, 1764310050000, ?)", (json.dumps({"role": "assistant", "parentID": "m1"}),))
+            oc.execute("INSERT INTO part VALUES ('pt1', 'm1', 'oc-sess-0001', 1764310000000, 1764310000000, ?)", (json.dumps({"type": "text", "text": "OpenCode unique marker opencode_dns_rule_42"}),))
+            oc.execute("INSERT INTO part VALUES ('pt2', 'm2', 'oc-sess-0001', 1764310050000, 1764310050000, ?)", (json.dumps({"type": "text", "text": "Applied opencode_dns_rule_42 cleanly"}),))
+            oc.close()
+
+            # Seed VS Code Copilot .jsonl store
+            ws_dir = vscode_dir / "workspaceStorage" / "ws1"
+            (ws_dir / "chatSessions").mkdir(parents=True, exist_ok=True)
+            (ws_dir / "workspace.json").write_text(json.dumps({"folder": "file:///workspace/vscode-app"}), encoding="utf-8")
+            vs_lines = [
+                json.dumps({"kind": 0, "v": {"sessionId": "vs-sess-0001", "creationDate": 1764320000000, "requests": []}}),
+                json.dumps({"kind": 2, "k": ["requests"], "v": [{"requestId": "r0", "timestamp": 1764320010000, "message": {"text": "Fix vscode_widget_bug_77"}, "response": [{"kind": "markdownContent", "value": "Patched vscode_widget_bug_77"}]}]}),
+            ]
+            (ws_dir / "chatSessions" / "vs-sess-0001.jsonl").write_text("\n".join(vs_lines) + "\n", encoding="utf-8")
+
+            # Seed Codex rollout .jsonl store
+            codex_dir.mkdir(parents=True, exist_ok=True)
+            cx_lines = [
+                json.dumps({"timestamp": "2026-11-28T14:00:00Z", "type": "session_meta", "payload": {"id": "cx-sess-0001", "timestamp": "2026-11-28T14:00:00Z", "cwd": "/work/codex-svc"}}),
+                json.dumps({"timestamp": "2026-11-28T14:00:01Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Check codex_pipeline_token_88"}]}}),
+                json.dumps({"timestamp": "2026-11-28T14:00:02Z", "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Verified codex_pipeline_token_88 ok"}]}}),
+            ]
+            (codex_dir / "rollout-2026-11-28-cx.jsonl").write_text("\n".join(cx_lines) + "\n", encoding="utf-8")
+
+            # Pre-seed existing raw-memory registration with custom env var to verify upgrade preservation!
+            mcp_config.write_text(
+                json.dumps({
+                    "mcpServers": {
+                        "existing-sibling": {"type": "local", "command": "echo", "args": ["ok"]},
+                        "raw-memory": {
+                            "type": "local",
+                            "command": "old-python",
+                            "args": ["-u", "old-server.py"],
+                            "env": {
+                                "RAW_MEMORY_REDACT_USERS": "custompreserveuser",
+                                "RAW_MEMORY_VSCODE_DIRS": str(vscode_dir),
+                            },
+                        },
+                    }
+                }, indent=2),
+                encoding="utf-8",
+            )
+
+            env = _isolated_home_env(fake_home)
+            res_inst = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "install.py"),
+                    "--sources",
+                    "copilot-cli,opencode,vscode-copilot,codex",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(res_inst.returncode, 0, f"install failed: {res_inst.stderr}\n{res_inst.stdout}")
+
+            cfg_data = json.loads(mcp_config.read_text(encoding="utf-8"))
+            entry = cfg_data["mcpServers"]["raw-memory"]
+            self.assertEqual(entry["env"]["RAW_MEMORY_REDACT_USERS"], "custompreserveuser")
+            self.assertEqual(entry["env"]["RAW_MEMORY_VSCODE_DIRS"], str(vscode_dir))
+            self.assertEqual(entry["env"]["RAW_MEMORY_SOURCES"], "copilot-cli,opencode,vscode-copilot,codex")
+
+            resps = _run_mcp_exchange(
+                entry,
+                env,
+                [
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1.1"}}},
+                    {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "raw_memory_stats", "arguments": {"force_sync": True}}},
+                    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "raw_memory_recall", "arguments": {"query": "opencode_dns_rule_42", "source": "opencode", "days": 0}}},
+                    {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "raw_memory_recall", "arguments": {"query": "vscode_widget_bug_77", "days": 0}}},
+                    {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "raw_memory_recall", "arguments": {"query": "codex_pipeline_token_88", "source": "codex", "days": 0}}},
+                    {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "raw_memory_recall", "arguments": {"query": "test", "source": "unknown-src", "days": 0}}},
+                ],
+            )
+
+            # Verify zero leaks across ALL decoded JSON leaves
+            for leaf in _iter_decoded_string_leaves(resps):
+                low = leaf.lower()
+                for forbidden in (fake_token, "privatecorp.invalid", "decoy_credential_must_never_be_read", str(fake_home), fake_home.as_posix(), fake_home.name):
+                    self.assertNotIn(forbidden.lower(), low, f"Leaked '{forbidden}' in leaf: {leaf[:140]}")
+
+            stats = json.loads(resps[2]["result"]["content"][0]["text"])  # type: ignore[index]
+            self.assertEqual(stats["status"], "ok")
+            self.assertEqual(stats["schema_version"], 2)
+            self.assertEqual(stats["session_count"], 4)
+            for src_name in ("copilot-cli", "opencode", "vscode-copilot", "codex"):
+                self.assertEqual(stats["sources"][src_name]["session_count"], 1)
+
+            rec_oc = json.loads(resps[3]["result"]["content"][0]["text"])  # type: ignore[index]
+            self.assertEqual(rec_oc["returned_count"], 1)
+            self.assertEqual(rec_oc["chunks"][0]["source"], "opencode")
+
+            rec_vs = json.loads(resps[4]["result"]["content"][0]["text"])  # type: ignore[index]
+            self.assertEqual(rec_vs["returned_count"], 1)
+            self.assertEqual(rec_vs["chunks"][0]["source"], "vscode-copilot")
+            self.assertEqual(rec_vs["chunks"][0]["repository"], "vscode-app")
+
+            rec_cx = json.loads(resps[5]["result"]["content"][0]["text"])  # type: ignore[index]
+            self.assertEqual(rec_cx["returned_count"], 1)
+            self.assertEqual(rec_cx["chunks"][0]["source"], "codex")
+
+            # Unknown source filter returns explicit invalid_argument error
+            self.assertTrue(resps[6]["result"]["isError"])  # type: ignore[index]
+            rec_bad = json.loads(resps[6]["result"]["content"][0]["text"])  # type: ignore[index]
+            self.assertEqual(rec_bad["status"], "invalid_argument")
+
+            # Uninstall cleans up raw-memory while preserving sibling
+            res_un = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "install.py"), "--uninstall"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(res_un.returncode, 0)
+            after = json.loads(mcp_config.read_text(encoding="utf-8"))
+            self.assertNotIn("raw-memory", after["mcpServers"])
+            self.assertIn("existing-sibling", after["mcpServers"])
+            self.assertIsNotNone(sid)
 
 
 if __name__ == "__main__":

@@ -30,7 +30,7 @@ from config import (
     RawMemoryConfig,
 )
 
-TOKENIZER_VERSION = 1
+TOKENIZER_VERSION = 2
 
 MAX_CHUNK_UNITS = DEFAULT_MAX_CHUNK_UNITS
 CHUNK_OVERLAP_UNITS = DEFAULT_CHUNK_OVERLAP_UNITS
@@ -216,6 +216,7 @@ def chunk_sanitized_turn(
     user_clean: str,
     assistant_clean: str,
     *,
+    source: str = "copilot-cli",
     user_blocked: bool = False,
     assistant_blocked: bool = False,
     config: RawMemoryConfig | None = None,
@@ -242,7 +243,7 @@ def chunk_sanitized_turn(
 
     full = "\n".join(parts)
     ts_short = (timestamp or "")[:19]
-    header = f"[{ts_short} | sess:{session_id[:8]} | t{turn_index}] "
+    header = f"[{ts_short} | {source} | sess:{session_id[:8]} | t{turn_index}] "
     max_body_chars = max(200, max_chars - len(header))
 
     pieces: list[str] = []
@@ -506,6 +507,7 @@ def recall_from_connection(
     top_k: int = 10,
     days: int = 30,
     repo: str | None = None,
+    source: str | None = None,
     exclude_session_id: str | None = None,
     now_epoch: float | None = None,
     budget_bytes: int | None = None,
@@ -514,6 +516,7 @@ def recall_from_connection(
     """
     Execute dual Stage-1 candidate generation + Stage-2 reranking + deterministic
     invariants + relevance-first UTF-8 budgeting + chronological output sorting.
+    All joins use composite (source, session_id) keys.
     Must be called inside an active read transaction after exact-version verification.
     """
     weights_map = config.mode_weights if config is not None else MODE_WEIGHTS
@@ -550,6 +553,9 @@ def recall_from_connection(
     if cutoff_epoch > 0:
         filter_sql.append("c.timestamp_epoch >= ?")
         filter_params.append(cutoff_epoch)
+    if source and source.strip():
+        filter_sql.append("c.source = ?")
+        filter_params.append(source.strip())
     if repo and repo.strip():
         filter_sql.append("LOWER(s.repository) LIKE ?")
         filter_params.append(f"%{repo.strip().lower()}%")
@@ -574,7 +580,7 @@ def recall_from_connection(
                 SELECT c.chunk_id, bm25(chunks_fts) AS bm
                 FROM chunks_fts
                 JOIN chunks c ON c.chunk_id = chunks_fts.rowid
-                JOIN indexed_sessions s ON s.session_id = c.session_id
+                JOIN indexed_sessions s ON s.source = c.source AND s.session_id = c.session_id
                 WHERE chunks_fts MATCH ? {where_extra}
                 ORDER BY bm ASC
                 LIMIT ?
@@ -593,7 +599,7 @@ def recall_from_connection(
             SELECT c.chunk_id, COUNT(DISTINCT t.token) AS hit_cnt
             FROM chunk_tech_tokens t
             JOIN chunks c ON c.chunk_id = t.chunk_id
-            JOIN indexed_sessions s ON s.session_id = c.session_id
+            JOIN indexed_sessions s ON s.source = c.source AND s.session_id = c.session_id
             WHERE t.token IN ({ph}) {where_extra}
             GROUP BY c.chunk_id
             ORDER BY hit_cnt DESC, c.timestamp_epoch DESC
@@ -612,9 +618,9 @@ def recall_from_connection(
                 SELECT c.chunk_id, bm25(chunks_fts) AS bm
                 FROM chunks_fts
                 JOIN chunks c ON c.chunk_id = chunks_fts.rowid
-                JOIN indexed_sessions s ON s.session_id = c.session_id
+                JOIN indexed_sessions s ON s.source = c.source AND s.session_id = c.session_id
                 WHERE chunks_fts MATCH ? {where_extra}
-                ORDER BY c.timestamp_epoch DESC, c.turn_index DESC, c.chunk_seq DESC
+                ORDER BY c.timestamp_epoch DESC, c.source DESC, c.session_id DESC, c.turn_index DESC, c.chunk_seq DESC
                 LIMIT ?
                 """,
                 [fts_expr, *filter_params, recent_limit],
@@ -629,9 +635,9 @@ def recall_from_connection(
                 SELECT DISTINCT c.chunk_id
                 FROM chunk_tech_tokens t
                 JOIN chunks c ON c.chunk_id = t.chunk_id
-                JOIN indexed_sessions s ON s.session_id = c.session_id
+                JOIN indexed_sessions s ON s.source = c.source AND s.session_id = c.session_id
                 WHERE t.token IN ({ph}) {where_extra}
-                ORDER BY c.timestamp_epoch DESC, c.turn_index DESC, c.chunk_seq DESC
+                ORDER BY c.timestamp_epoch DESC, c.source DESC, c.session_id DESC, c.turn_index DESC, c.chunk_seq DESC
                 LIMIT ?
                 """,
                 [*exact_tech, *filter_params, recent_limit],
@@ -647,7 +653,7 @@ def recall_from_connection(
             "chunks": [],
         }
 
-    # Materialize candidate chunk text + session metadata in safe SQLite IN batches
+    # Materialize candidate chunk text + live session metadata using composite (source, session_id) join
     cand_ids = list(cand_bm25.keys())
     candidates: dict[int, dict[str, Any]] = {}
     for i in range(0, len(cand_ids), 500):
@@ -655,11 +661,11 @@ def recall_from_connection(
         cid_ph = ",".join("?" for _ in batch)
         for row in conn.execute(
             f"""
-            SELECT c.chunk_id, c.session_id, c.turn_index, c.chunk_seq,
+            SELECT c.chunk_id, c.source, c.session_id, c.turn_index, c.chunk_seq,
                    c.timestamp, c.timestamp_epoch, c.raw_text,
                    s.repository, s.session_name, f.search_tokens
             FROM chunks c
-            JOIN indexed_sessions s ON s.session_id = c.session_id
+            JOIN indexed_sessions s ON s.source = c.source AND s.session_id = c.session_id
             JOIN chunks_fts f ON f.rowid = c.chunk_id
             WHERE c.chunk_id IN ({cid_ph})
             """,
@@ -668,6 +674,7 @@ def recall_from_connection(
             cid = int(row["chunk_id"])
             candidates[cid] = {
                 "chunk_id": cid,
+                "source": row["source"],
                 "session_id": row["session_id"],
                 "turn_index": int(row["turn_index"]),
                 "chunk_seq": int(row["chunk_seq"]),
@@ -759,12 +766,12 @@ def recall_from_connection(
     for rank_i, c in enumerate(scored, start=1):
         c["relevance_rank"] = rank_i
 
-    # Cap at 2 chunks per turn in primary tier so one verbose turn does not crowd out distinct hops
-    turn_seen_counts: dict[tuple[str, int], int] = {}
+    # Cap at 2 chunks per (source, session_id, turn_index) in primary tier
+    turn_seen_counts: dict[tuple[str, str, int], int] = {}
     primary_diverse: list[dict[str, Any]] = []
     overflow_same_turn: list[dict[str, Any]] = []
     for c in scored:
-        tk = (c["session_id"], c["turn_index"])
+        tk = (c["source"], c["session_id"], c["turn_index"])
         cnt = turn_seen_counts.get(tk, 0)
         turn_seen_counts[tk] = cnt + 1
         if cnt < 2:
@@ -773,8 +780,9 @@ def recall_from_connection(
             overflow_same_turn.append(c)
     diversified = primary_diverse + overflow_same_turn
 
-    # Deterministic Invariant 2: mode="current_state" reserves slot #1 for newest qualifying match
+    # Deterministic Invariant 2: mode="current_state" reserves slot #1 globally for newest qualifying match
     ordered_for_budget = list(diversified)
+    reserved_cid: int | None = None
     if mode == "current_state" and diversified:
         top_score = diversified[0]["score"]
         score_floor = 0.50 * top_score
@@ -788,20 +796,21 @@ def recall_from_connection(
             qualifying = [c for c in diversified if c["score"] >= score_floor] or diversified
         newest_q = max(
             qualifying,
-            key=lambda c: (c["timestamp_epoch"], c["session_id"], c["turn_index"], c["chunk_seq"]),
+            key=lambda c: (c["timestamp_epoch"], c["source"], c["session_id"], c["turn_index"], c["chunk_seq"]),
         )
+        reserved_cid = newest_q["chunk_id"]
         ordered_for_budget = [newest_q] + [c for c in diversified if c["chunk_id"] != newest_q["chunk_id"]]
 
     # Relevance-first UTF-8 byte budgeting BEFORE chronological sorting
-    # Reserve exact overhead for outer JSON envelope fields (data_trust, status, mode, sync_status, timings, counts)
-    wrapper_reserve = 320
+    wrapper_reserve = 340
     retained: list[dict[str, Any]] = []
     used_bytes = wrapper_reserve
     for c in ordered_for_budget:
         if len(retained) >= top_k:
             break
-        item_base = {
-            "ref": f"{c['session_id'][:8]}#t{c['turn_index']}",
+        item_base: dict[str, Any] = {
+            "source": c["source"],
+            "ref": f"{c['source']}:{c['session_id'][:8]}#t{c['turn_index']}",
             "session_id": c["session_id"],
             "turn_index": c["turn_index"],
             "chunk_seq": c["chunk_seq"],
@@ -815,6 +824,8 @@ def recall_from_connection(
         }
         est = len(json.dumps(item_base, ensure_ascii=False).encode("utf-8")) + 2
         if used_bytes + est <= eff_budget:
+            item_base["_timestamp_epoch"] = c["timestamp_epoch"]
+            item_base["_reserved_current_state"] = c["chunk_id"] == reserved_cid
             retained.append(item_base)
             used_bytes += est
         else:
@@ -829,13 +840,24 @@ def recall_from_connection(
                     force_min_fit=(len(retained) == 0),
                 )
                 if fitted:
+                    item_base["_timestamp_epoch"] = c["timestamp_epoch"]
+                    item_base["_reserved_current_state"] = c["chunk_id"] == reserved_cid
                     retained.append(item_base)
                     used_bytes += est2
             if eff_budget - used_bytes < 320:
                 break
 
-    # Sort retained items chronologically only AFTER relevance-first budgeting
-    retained.sort(key=lambda item: (item["timestamp"], item["session_id"], item["turn_index"], item["chunk_seq"]))
+    # Sort retained items chronologically (using sub-second epoch precision) AFTER budgeting
+    retained.sort(
+        key=lambda item: (
+            item["_timestamp_epoch"],
+            item["timestamp"],
+            item["source"],
+            item["session_id"],
+            item["turn_index"],
+            item["chunk_seq"],
+        )
+    )
 
     return {
         "candidates_scanned": len(candidates),

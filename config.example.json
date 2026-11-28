@@ -1,4 +1,29 @@
 {
+  "sources": {
+    "copilot-cli": {
+      "mode": "enabled",
+      "path": null
+    },
+    "opencode": {
+      "mode": "disabled",
+      "path": null,
+      "include_reasoning": false,
+      "include_synthetic": false
+    },
+    "vscode-copilot": {
+      "mode": "disabled",
+      "paths": null
+    },
+    "codex": {
+      "mode": "disabled",
+      "path": null
+    },
+    "claude-code": {
+      "mode": "disabled",
+      "path": null
+    }
+  },
+  "max_session_file_mb": 50,
   "reconcile_ttl_sec": 60.0,
   "full_hash_reconcile_sec": 300.0,
   "cache_busy_timeout_ms": 5000,
