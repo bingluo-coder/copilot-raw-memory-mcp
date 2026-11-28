@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} (Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.10"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: windows-latest
+            python-version: "3.13"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Verify SQLite FTS5 support
+        run: python -c "import sqlite3; c=sqlite3.connect(':memory:'); c.execute('CREATE VIRTUAL TABLE t USING fts5(x)'); print('SQLite FTS5 OK')"
+
+      - name: Run unit test suite
+        env:
+          PYTHONUTF8: "1"
+        run: python -m unittest discover -s tests -p "test_raw_memory.py" -v
+
+      - name: Run end-to-end integration tests
+        env:
+          PYTHONUTF8: "1"
+        run: python -m unittest discover -s tests -p "test_integration_e2e.py" -v
+
+      - name: Run tracked-file leak and hygiene audit
+        env:
+          PYTHONUTF8: "1"
+        run: python scripts/leak_audit.py
+
+  test-macos:
+    name: macos-latest (Python 3.13)
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Verify SQLite FTS5 support
+        run: python -c "import sqlite3; c=sqlite3.connect(':memory:'); c.execute('CREATE VIRTUAL TABLE t USING fts5(x)'); print('SQLite FTS5 OK')"
+
+      - name: Run unit test suite
+        env:
+          PYTHONUTF8: "1"
+        run: python -m unittest discover -s tests -p "test_raw_memory.py" -v
+
+      - name: Run end-to-end integration tests
+        env:
+          PYTHONUTF8: "1"
+        run: python -m unittest discover -s tests -p "test_integration_e2e.py" -v
+
+      - name: Run tracked-file leak and hygiene audit
+        env:
+          PYTHONUTF8: "1"
+        run: python scripts/leak_audit.py

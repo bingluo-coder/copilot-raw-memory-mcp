@@ -1,0 +1,29 @@
+# Rebuildable SQLite FTS5 cache, database files & sidecars
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite*
+*.sqlite*-wal
+*.sqlite*-shm
+*.sqlite*-journal
+session-store.db*
+raw_memory_index*.db*
+cache/
+
+# Optional local user configuration & secret env files
+config.json
+.env
+.env.*
+!.env.example
+
+# Python bytecode & test artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# OS metadata
+.DS_Store
+Thumbs.db

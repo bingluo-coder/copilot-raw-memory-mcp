@@ -1,0 +1,44 @@
+{
+  "reconcile_ttl_sec": 60.0,
+  "full_hash_reconcile_sec": 300.0,
+  "cache_busy_timeout_ms": 5000,
+  "source_busy_timeout_ms": 2000,
+  "max_chunk_units": 230,
+  "chunk_overlap_units": 40,
+  "max_chunk_chars": 1250,
+  "chunk_overlap_chars": 220,
+  "cjk_unit_chars": 6,
+  "max_turn_field_chars": 6000,
+  "extra_tech_keywords": [],
+  "mode_weights": {
+    "balanced": {
+      "bm25": 0.44,
+      "lex": 0.24,
+      "tech": 0.22,
+      "recency": 0.10
+    },
+    "forensic": {
+      "bm25": 0.42,
+      "lex": 0.26,
+      "tech": 0.32,
+      "recency": 0.00
+    },
+    "current_state": {
+      "bm25": 0.34,
+      "lex": 0.18,
+      "tech": 0.20,
+      "recency": 0.28
+    }
+  },
+  "recency_half_life_days": 14.0,
+  "candidate_pool_size": 128,
+  "current_state_recent_pool": 32,
+  "max_fts_query_tokens": 32,
+  "max_response_budget_bytes": 28000,
+  "extra_bilingual_aliases": {},
+  "disable_default_bilingual_aliases": false,
+  "extra_redact_users": [],
+  "extra_personal_domains": [],
+  "extra_allowed_domains": [],
+  "lab_domain_marker": "lab"
+}
