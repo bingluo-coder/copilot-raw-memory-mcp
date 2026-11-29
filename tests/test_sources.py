@@ -811,6 +811,267 @@ class TestMultiSourceAdaptersAndSecurity(unittest.TestCase):
         self.assertEqual(idx_off.recall("prune_unique_token_999", days=0)[0]["returned_count"], 0)
         self.assertIsNotNone(install_mod)
 
+    # ------------------------------------------------------------------
+    # 7. v1.1.1 Per-source stat short-circuit, privacy escalation,
+    #    probe fail-closed (sync_dirty=1), force_sync & full_hash expiry
+    # ------------------------------------------------------------------
+    def test_07_per_source_stat_short_circuit_escalation_and_fail_closed(self) -> None:
+        oc_db = self.root / "oc_shortcircuit.db"
+        oc = make_opencode_db(oc_db)
+        oc.execute("INSERT INTO project VALUES ('p1', '/work/oc-sc', 'oc-sc-repo')")
+        oc.execute("INSERT INTO session VALUES ('oc-sc-0001', 'p1', NULL, 'OpenCode steady', '/work/oc-sc', 1764300000000, 1764300000000)")
+        oc.execute("INSERT INTO message VALUES ('msc1', 'oc-sc-0001', 1764300001000, 1764300001000, ?)", (json.dumps({"role": "user"}),))
+        # Contains bare 'escalateddom.invalid' (not yet a discovered private domain!)
+        oc.execute("INSERT INTO part VALUES ('psc1', 'msc1', 'oc-sc-0001', 1764300001000, 1764300001000, ?)", (json.dumps({"type": "text", "text": "Steady oc_steady_marker mentioning escalateddom.invalid"}),))
+        oc.close()
+
+        cfg = cfg_mod.load_config(
+            env={},
+            overrides={
+                "source_db": self.cop_db,
+                "cache_dir": self.cache_dir,
+                "reconcile_ttl_sec": 60.0,
+                "full_hash_reconcile_sec": 300.0,
+                "source_busy_timeout_ms": 60,
+                "sources": {
+                    "copilot-cli": {"mode": "enabled", "path": str(self.cop_db)},
+                    "opencode": {"mode": "enabled", "path": str(oc_db)},
+                },
+            },
+        )
+        idx = indexer.RawMemoryIndex(config=cfg)
+        idx_warm2 = indexer.RawMemoryIndex(config=cfg)
+        self.assertEqual(idx.sync(force_sync=True), "full_rebuild")
+
+        # 1. Updating copilot-cli while opencode is unchanged MUST short-circuit opencode (stat_noop)
+        #    and NEVER invoke OpenCodeAdapter.read_snapshot!
+        c = sqlite3.connect(str(self.cop_db), isolation_level=None)
+        c.execute(
+            "INSERT INTO turns(session_id, turn_index, user_message, assistant_response, timestamp) "
+            "VALUES ('cop-00000001', 1, 'Routine update routineupdatexyz1', 'Done', '2026-11-28T02:00:00Z')"
+        )
+        c.execute("UPDATE sessions SET updated_at = '2026-11-28T02:00:00Z' WHERE id = 'cop-00000001'")
+        c.close()
+
+        with mock.patch.object(
+            src_mod.OpenCodeAdapter,
+            "read_snapshot",
+            side_effect=AssertionError("OpenCode read_snapshot must NOT run during stat_noop short-circuit"),
+        ):
+            st_inc = idx.sync(force_sync=False)
+            self.assertEqual(st_inc, "incremental_updated_1")
+
+        stats1, err1 = idx.stats(force_sync=False)
+        self.assertFalse(err1)
+        self.assertEqual(stats1["sources"]["opencode"]["last_sync_status"], "stat_noop")
+        self.assertEqual(stats1["sources"]["opencode"]["turn_count"], 1)
+        self.assertEqual(stats1["sources"]["copilot-cli"]["turn_count"], 2)
+        self.assertEqual(idx.recall("routineupdatexyz1", days=0)[0]["returned_count"], 1)
+
+        # 2. copilot-cli introduces brand-new .lab.escalateddom.invalid while opencode is UNCHANGED ->
+        #    MUST automatically escalate to full all-sources rebuild and scrub bare 'escalateddom.invalid' from opencode!
+        c = sqlite3.connect(str(self.cop_db), isolation_level=None)
+        c.execute(
+            "INSERT INTO turns(session_id, turn_index, user_message, assistant_response, timestamp) "
+            "VALUES ('cop-00000001', 2, 'Added https://vault.lab.escalateddom.invalid endpoint', 'OK', '2026-11-28T03:00:00Z')"
+        )
+        c.execute("UPDATE sessions SET updated_at = '2026-11-28T03:00:00Z' WHERE id = 'cop-00000001'")
+        c.close()
+
+        st_esc = idx.sync(force_sync=False)
+        self.assertEqual(st_esc, "full_rebuild_domain_change")
+        gt_oc, err_oc = idx.get_turn("oc-sc-0001", 0, window=0, source="opencode")
+        self.assertFalse(err_oc)
+        self.assertNotIn("escalateddom.invalid", gt_oc["turns"][0]["user_message"])
+
+        # 3. Unchanged-stat opencode becomes locked (BEGIN EXCLUSIVE) while copilot-cli updates ->
+        #    probe_accessible MUST fail closed, set sync_dirty=1, and block ALL 3 tools on warm second process!
+        #    (Reset opencode stat first after mode switch so opencode stat matches cache before lock)
+        lock_oc = sqlite3.connect(str(oc_db), isolation_level=None)
+        lock_oc.execute("PRAGMA journal_mode = DELETE")
+        lock_oc.close()
+        self.assertEqual(idx.sync(force_sync=True), "reconciled_noop")
+
+        c = sqlite3.connect(str(self.cop_db), isolation_level=None)
+        c.execute(
+            "INSERT INTO turns(session_id, turn_index, user_message, assistant_response, timestamp) "
+            "VALUES ('cop-00000001', 3, 'Blocked turn cop_blocked_during_oc_lock', 'OK', '2026-11-28T04:00:00Z')"
+        )
+        c.execute("UPDATE sessions SET updated_at = '2026-11-28T04:00:00Z' WHERE id = 'cop-00000001'")
+        c.close()
+
+        lock_oc = sqlite3.connect(str(oc_db), isolation_level=None)
+        lock_oc.execute("BEGIN EXCLUSIVE")
+        try:
+            p_fail, e_fail = idx.recall("cop_blocked_during_oc_lock", source="copilot-cli", days=0)
+            self.assertTrue(e_fail)
+            self.assertEqual(p_fail["status"], "sync_incomplete")
+            self.assertEqual(p_fail["chunks"], [])
+
+            # Warm second process sees durable sync_dirty=1 and fails closed across ALL 3 tools!
+            for payload, is_err in (
+                idx_warm2.recall("oc_steady_marker", days=0),
+                idx_warm2.get_turn("oc-sc-0001", 0, source="opencode"),
+                idx_warm2.stats(force_sync=False),
+            ):
+                self.assertTrue(is_err)
+                self.assertEqual(payload["status"], "sync_incomplete")
+                self.assertEqual(payload.get("chunks", []), [])
+                self.assertEqual(payload.get("turns", []), [])
+                self.assertNotIn("turn_count", payload)
+        finally:
+            lock_oc.execute("COMMIT")
+            lock_oc.execute("PRAGMA journal_mode = WAL")
+            lock_oc.close()
+
+        # Recovers cleanly once unlocked
+        self.assertEqual(idx.stats(force_sync=False)[0]["status"], "ok")
+
+        # 4. force_sync=True AND full_hash_reconcile_sec expiry BOTH bypass stat_noop and perform full scan
+        orig_oc_read = src_mod.OpenCodeAdapter.read_snapshot
+        oc_calls = 0
+
+        def _counting_oc_read(self_ad, *args, **kwargs):
+            nonlocal oc_calls
+            oc_calls += 1
+            return orig_oc_read(self_ad, *args, **kwargs)
+
+        with mock.patch.object(src_mod.OpenCodeAdapter, "read_snapshot", new=_counting_oc_read):
+            # force_sync=True MUST call OpenCode read_snapshot even when stats unchanged
+            idx.sync(force_sync=True)
+            self.assertEqual(oc_calls, 1)
+
+            # Expire opencode's per-source last_full_hash_epoch in source_state -> next non-forced sync MUST call OpenCode read_snapshot!
+            cache_c = sqlite3.connect(str(idx.cache_path), isolation_level=None)
+            cache_c.execute("UPDATE source_state SET last_full_hash_epoch = 0 WHERE source = 'opencode'")
+            cache_c.close()
+
+            idx.sync(force_sync=False)
+            self.assertEqual(oc_calls, 2)
+
+    # ------------------------------------------------------------------
+    # 8. v1.1.1 review regressions: same-mtime/same-size SQLite header+WAL
+    #    change counter, carrier DatabaseError -> sync_dirty=1, pre-v1.1.1
+    #    cache upgrade meta seeding
+    # ------------------------------------------------------------------
+    def test_08_v111_header_change_counter_carrier_dberr_and_upgrade_meta_seed(self) -> None:
+        oc_db = self.root / "oc_hdr.db"
+        oc = make_opencode_db(oc_db)
+        oc.execute("INSERT INTO project VALUES ('p1', '/work/h', 'hdr-repo')")
+        oc.execute("INSERT INTO session VALUES ('oc-hdr-0001', 'p1', NULL, 'Header test', '/work/h', 1764300000000, 1764300000000)")
+        oc.execute("INSERT INTO message VALUES ('mh1', 'oc-hdr-0001', 1764300001000, 1764300001000, ?)", (json.dumps({"role": "user"}),))
+        # Exact 27-char placeholder string so the in-place UPDATE keeps exact byte length!
+        orig_txt = "Ping https://x.pub.placeholder.ok"
+        repl_txt = "Ping https://x.lab.samemt.invalid"
+        self.assertEqual(len(orig_txt), len(repl_txt))
+        oc.execute("INSERT INTO part VALUES ('ph1', 'mh1', 'oc-hdr-0001', 1764300001000, 1764300001000, ?)", (json.dumps({"type": "text", "text": orig_txt}),))
+        oc.close()
+
+        # Copilot DB has a bare mention of samemt.invalid + an email in session summary (metadata redaction!)
+        c = sqlite3.connect(str(self.cop_db), isolation_level=None)
+        c.execute("UPDATE sessions SET summary = 'Summary with ops@priv.example' WHERE id = 'cop-00000001'")
+        c.execute(
+            "INSERT INTO turns(session_id, turn_index, user_message, assistant_response, timestamp) "
+            "VALUES ('cop-00000001', 1, 'Earlier bare host samemt.invalid noted', 'OK', '2026-11-28T02:00:00Z')"
+        )
+        c.close()
+
+        cfg = cfg_mod.load_config(
+            env={},
+            overrides={
+                "source_db": self.cop_db,
+                "cache_dir": self.cache_dir,
+                "reconcile_ttl_sec": 60.0,
+                "full_hash_reconcile_sec": 300.0,
+                "sources": {
+                    "copilot-cli": {"mode": "enabled", "path": str(self.cop_db)},
+                    "opencode": {"mode": "enabled", "path": str(oc_db)},
+                },
+            },
+        )
+        idx = indexer.RawMemoryIndex(config=cfg)
+        idx_warm2 = indexer.RawMemoryIndex(config=cfg)
+        self.assertEqual(idx.sync(force_sync=True), "full_rebuild")
+
+        # Record exact original stat (mtime_ns, size) of oc_db AND -wal before in-place UPDATE
+        st_db_before = oc_db.stat()
+        wal_p = Path(str(oc_db) + "-wal")
+        st_wal_before = wal_p.stat() if wal_p.exists() else None
+        fp_before = src_mod._sqlite_stat_fingerprint(oc_db)
+
+        # 1. Perform in-place same-length UPDATE WITHOUT bumping time_updated, checkpoint, AND restore original mtime_ns!
+        oc = sqlite3.connect(str(oc_db), isolation_level=None)
+        oc.execute("UPDATE part SET data = ? WHERE id = 'ph1'", (json.dumps({"type": "text", "text": repl_txt}),))
+        oc.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        oc.close()
+        os.utime(oc_db, ns=(st_db_before.st_atime_ns, st_db_before.st_mtime_ns))
+        if st_wal_before is not None and wal_p.exists():
+            os.utime(wal_p, ns=(st_wal_before.st_atime_ns, st_wal_before.st_mtime_ns))
+
+        # File size AND mtime_ns are identical, yet SQLite header change counter changed -> fingerprint MUST differ!
+        self.assertEqual(oc_db.stat().st_size, st_db_before.st_size)
+        self.assertEqual(oc_db.stat().st_mtime_ns, st_db_before.st_mtime_ns)
+        fp_after = src_mod._sqlite_stat_fingerprint(oc_db)
+        self.assertNotEqual(fp_before, fp_after)
+
+        # Next non-forced sync MUST NOT short-circuit opencode — must discover .lab.samemt.invalid & scrub copilot-cli!
+        st_res = idx.sync(force_sync=False)
+        self.assertEqual(st_res, "full_rebuild_domain_change")
+        gt_cop, err_cop = idx.get_turn("cop-00000001", 1, window=0, source="copilot-cli")
+        self.assertFalse(err_cop)
+        self.assertNotIn("samemt.invalid", gt_cop["turns"][0]["user_message"])
+
+        # 2. Carrier DatabaseError (corrupt carrier page during stat_noop verification) -> MUST set sync_dirty=1 & fail closed!
+        # Trigger sync by expiring reconcile_ttl_sec (opencode is unchanged & has 'oc-hdr-0001' as carrier!)
+        cache_c = sqlite3.connect(str(idx.cache_path), isolation_level=None)
+        cache_c.execute("UPDATE index_meta SET value = '0' WHERE key = 'last_reconcile_epoch'")
+        cache_c.close()
+
+        with mock.patch.object(
+            src_mod.OpenCodeAdapter,
+            "_discover_domains_on_conn",
+            side_effect=sqlite3.DatabaseError("database disk image is malformed"),
+        ):
+            p_err, is_err = idx.recall("Header", days=0)
+            self.assertTrue(is_err)
+            self.assertEqual(p_err["status"], "sync_incomplete")
+            self.assertEqual(p_err["chunks"], [])
+
+        # Confirm durable sync_dirty=1 was persisted so warm second process ALSO fails closed!
+        cache_c = sqlite3.connect(str(idx.cache_path), isolation_level=None)
+        dirty_val = cache_c.execute("SELECT value FROM index_meta WHERE key = 'sync_dirty'").fetchone()[0]
+        cache_c.close()
+        self.assertEqual(dirty_val, "1")
+        # Clear mock -> warm second process still sees sync_dirty=1 until clean sync completes, then recovers cleanly
+        st_rec, err_rec = idx_warm2.stats(force_sync=False)
+        self.assertFalse(err_rec)
+        self.assertEqual(st_rec["status"], "ok")
+        baseline_redactions = st_rec["total_redactions"]
+        self.assertGreaterEqual(baseline_redactions, 2)
+
+        # 3. Pre-v1.1.1 cache upgrade (missing source_meta_redactions / source_meta_blocked) MUST disallow stat_noop
+        #    until seeded, preserving exact total_redactions!
+        cache_c = sqlite3.connect(str(idx.cache_path), isolation_level=None)
+        cache_c.execute("DELETE FROM index_meta WHERE key IN ('source_meta_redactions', 'source_meta_blocked')")
+        cache_c.execute("UPDATE index_meta SET value = '0' WHERE key = 'last_reconcile_epoch'")
+        cache_c.close()
+
+        st_seeded, err_seeded = idx.stats(force_sync=False)
+        self.assertFalse(err_seeded)
+        # Neither source was allowed to stat_noop on the unseeded upgrade pass -> exact metadata redactions preserved!
+        self.assertNotEqual(st_seeded["sources"]["opencode"]["last_sync_status"], "stat_noop")
+        self.assertNotEqual(st_seeded["sources"]["copilot-cli"]["last_sync_status"], "stat_noop")
+        self.assertEqual(st_seeded["total_redactions"], baseline_redactions)
+
+        # Now that maps ARE seeded, expiring reconcile_ttl_sec cleanly uses stat_noop while keeping exact total_redactions!
+        cache_c = sqlite3.connect(str(idx.cache_path), isolation_level=None)
+        cache_c.execute("UPDATE index_meta SET value = '0' WHERE key = 'last_reconcile_epoch'")
+        cache_c.close()
+        st_sc, err_sc = idx.stats(force_sync=False)
+        self.assertFalse(err_sc)
+        self.assertEqual(st_sc["sources"]["opencode"]["last_sync_status"], "stat_noop")
+        self.assertEqual(st_sc["total_redactions"], baseline_redactions)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

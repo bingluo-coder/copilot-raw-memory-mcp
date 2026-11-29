@@ -184,39 +184,89 @@ def safe_path_basename(raw_path: str | None) -> str:
 
 
 def _sqlite_stat_fingerprint(db_path: Path) -> str:
+    """
+    O(1) SQLite change signature combining:
+      - DB file (mtime_ns, size) + SQLite header bytes 24..32 (file change counter,
+        page count) and 40..44 (schema cookie)
+      - When -wal is non-empty: WAL (mtime_ns, size) + SHA-256 prefix over WAL
+        header (bytes 0..32: checkpoint_seq, salt1, salt2), last WAL frame 24-byte
+        header (cumulative checksums), and last 64 bytes of -wal.
+    Catches committed in-place same-length UPDATEs even if file size & mtime are restored.
+    """
     try:
         st = db_path.stat()
         db_m, db_s = st.st_mtime_ns, st.st_size
     except OSError:
         db_m, db_s = -1, -1
+
+    db_hdr_hex = ""
+    if db_s >= 44:
+        try:
+            with open(db_path, "rb") as fh:
+                hdr = fh.read(44)
+            if len(hdr) >= 44:
+                db_hdr_hex = (hdr[24:32] + hdr[40:44]).hex()
+        except OSError:
+            db_hdr_hex = "err"
+
     wal = Path(str(db_path) + "-wal")
     try:
         wst = wal.stat()
         w_m, w_s = wst.st_mtime_ns, wst.st_size
     except OSError:
         w_m, w_s = -1, -1
-    return f"{db_m}:{db_s}:{w_m}:{w_s}"
+
+    wal_sig = ""
+    if w_s > 0:
+        try:
+            with open(wal, "rb") as wfh:
+                wal_hdr = wfh.read(32)
+                last_frame_hdr = b""
+                if len(wal_hdr) >= 32:
+                    page_size = int.from_bytes(wal_hdr[8:12], "big")
+                    if page_size >= 512 and (page_size & (page_size - 1)) == 0:
+                        frame_size = 24 + page_size
+                        num_frames = (w_s - 32) // frame_size
+                        if num_frames >= 1:
+                            last_frame_off = 32 + (num_frames - 1) * frame_size
+                            wfh.seek(last_frame_off)
+                            last_frame_hdr = wfh.read(24)
+                wfh.seek(max(0, w_s - 64))
+                wal_tail = wfh.read(64)
+            wal_sig = hashlib.sha256(wal_hdr + last_frame_hdr + wal_tail).hexdigest()[:24]
+        except OSError:
+            wal_sig = "err"
+
+    return f"{db_m}:{db_s}:{db_hdr_hex}:{w_m}:{w_s}:{wal_sig}"
+
+
+def _is_empty_wal_sidecar_only_change(before_fp: str, after_fp: str) -> bool:
+    b_parts = before_fp.split(":")
+    a_parts = after_fp.split(":")
+    return (
+        len(b_parts) == 6
+        and len(a_parts) == 6
+        and b_parts[0] == a_parts[0]
+        and b_parts[1] == a_parts[1]
+        and b_parts[2] == a_parts[2]
+        and b_parts[4] == "-1"
+        and a_parts[4] == "0"
+        and a_parts[5] == ""
+    )
 
 
 def _post_ro_stat_fingerprint(db_path: Path, before_fp: str) -> str:
     """
-    If opening a WAL-mode DB read-only created a 0-byte -wal sidecar while db_mtime/db_size
-    remained identical, adopt the post-close fingerprint so the immediate next read hits
-    fresh_noop. Never mask real concurrent writes (db change or non-empty -wal).
+    After read_snapshot() closes a read-only SQLite connection, adopt the post-close
+    fingerprint ONLY when opening a WAL DB created a 0-byte empty -wal sidecar while
+    DB stats and header bytes stayed identical. Never mask concurrent writes.
     """
     after_fp = _sqlite_stat_fingerprint(db_path)
-    b_parts = before_fp.split(":")
-    a_parts = after_fp.split(":")
-    if (
-        len(b_parts) == 4
-        and len(a_parts) == 4
-        and b_parts[0] == a_parts[0]
-        and b_parts[1] == a_parts[1]
-        and b_parts[3] == "-1"
-        and a_parts[3] == "0"
-    ):
+    if _is_empty_wal_sidecar_only_change(before_fp, after_fp):
         return after_fp
     return before_fp
+
+
 def _open_sqlite_ro(db_path: Path, busy_timeout_ms: int) -> sqlite3.Connection:
     if not db_path.exists():
         raise SourceUnavailableError("Source SQLite database does not exist")
@@ -230,6 +280,8 @@ def _open_sqlite_ro(db_path: Path, busy_timeout_ms: int) -> sqlite3.Connection:
         )
     except sqlite3.OperationalError as exc:
         raise SourceBusyError(f"Unable to open read-only SQLite source ({type(exc).__name__})") from exc
+    except sqlite3.DatabaseError as exc:
+        raise SourceReadError(f"Source SQLite database corrupt on open ({type(exc).__name__})") from exc
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA query_only = ON")
@@ -237,7 +289,117 @@ def _open_sqlite_ro(db_path: Path, busy_timeout_ms: int) -> sqlite3.Connection:
     except sqlite3.OperationalError as exc:
         conn.close()
         raise SourceBusyError(f"Source SQLite database busy ({type(exc).__name__})") from exc
+    except sqlite3.DatabaseError as exc:
+        conn.close()
+        raise SourceReadError(f"Source SQLite database corrupt ({type(exc).__name__})") from exc
     return conn
+
+
+def _probe_sqlite_ro_accessible(db_path: Path, busy_timeout_ms: int) -> str:
+    """
+    Fast (<1 ms) read-only accessibility, lock, and change-counter probe for SQLite sources.
+    Executes SELECT COUNT(*) FROM sqlite_master inside BEGIN DEFERRED to acquire a genuine
+    SHARED lock on page 1. Compares before/after header+WAL change signatures; if any
+    material change occurred mid-probe (other than 0-byte empty -wal creation), returns a
+    non-matching sentinel so stat_noop is rejected and sync falls back to read_snapshot().
+    """
+    before_fp = _sqlite_stat_fingerprint(db_path)
+    src = _open_sqlite_ro(db_path, busy_timeout_ms)
+    try:
+        src.execute("BEGIN DEFERRED")
+        try:
+            src.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+            src.execute("COMMIT")
+        except Exception:
+            try:
+                src.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+    except sqlite3.OperationalError as exc:
+        raise SourceBusyError(f"Source SQLite DB busy/unreadable on probe ({type(exc).__name__})") from exc
+    except sqlite3.DatabaseError as exc:
+        raise SourceReadError(f"Source SQLite DB corrupt on probe ({type(exc).__name__})") from exc
+    finally:
+        src.close()
+
+    after_fp = _sqlite_stat_fingerprint(db_path)
+    if after_fp == before_fp or _is_empty_wal_sidecar_only_change(before_fp, after_fp):
+        return after_fp
+    # Material DB/WAL mutation occurred mid-probe: reject stat_noop and force full/delta snapshot
+    return f"mutated:{after_fp}"
+
+
+def _probe_verified_file_accessible(
+    root_real: Path,
+    rel_parts: Sequence[str],
+    expected_lstat: os.stat_result,
+    max_bytes: int,
+) -> bool:
+    """
+    Fast (<0.1 ms) open-handle accessibility, byte-range read-lock, and no-symlink
+    containment check without reading full file contents:
+      - Verifies no symlink components + O_NOFOLLOW open + S_ISREG + size <= max_bytes.
+      - Verifies opened fstat(fd) matches enumerated (st_dev, st_ino, st_size, st_mtime_ns).
+      - Reads 1 byte (when st_size > 0) to detect Windows byte-range / read locks.
+    Returns True if handle matched and remained stable, False if file mutated mid-probe
+    (caller rejects stat_noop and falls back to read_snapshot).
+    """
+    candidate, lst = _verify_no_symlink_components(root_real, rel_parts)
+    if not stat.S_ISREG(lst.st_mode):
+        raise SourceReadError("Allowlisted source entry is not a regular file")
+    if lst.st_size > max_bytes:
+        raise SourceReadError("Session file exceeds max_session_file_mb limit")
+    flags = os.O_RDONLY
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(str(candidate), flags)
+    except OSError as exc:
+        raise SourceReadError(f"Failed to open source file on probe ({type(exc).__name__})") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SourceReadError("Opened source handle is not a regular file")
+        if st.st_size > max_bytes:
+            raise SourceReadError("Session file exceeds max_session_file_mb limit")
+        if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != (
+            expected_lstat.st_dev,
+            expected_lstat.st_ino,
+            expected_lstat.st_size,
+            expected_lstat.st_mtime_ns,
+        ):
+            return False
+        if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != (
+            lst.st_dev,
+            lst.st_ino,
+            lst.st_size,
+            lst.st_mtime_ns,
+        ):
+            return False
+        if st.st_size > 0:
+            try:
+                sample = os.read(fd, 1)
+            except OSError as exc:
+                raise SourceReadError(f"Source file read-locked on probe ({type(exc).__name__})") from exc
+            if len(sample) != 1:
+                return False
+        st2 = os.fstat(fd)
+        if (st2.st_dev, st2.st_ino, st2.st_size, st2.st_mtime_ns) != (
+            st.st_dev,
+            st.st_ino,
+            st.st_size,
+            st.st_mtime_ns,
+        ):
+            return False
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return True
 
 
 def _verify_no_symlink_components(root_real: Path, rel_parts: Sequence[str]) -> tuple[Path, os.stat_result]:
@@ -438,6 +600,14 @@ class CopilotCliAdapter:
             return False, "not_present", {rid: False}
         return True, _sqlite_stat_fingerprint(self.db_path), {rid: True}
 
+    def probe_accessible(self, observed_roots: Mapping[str, bool]) -> tuple[bool, str, dict[str, bool]]:
+        rid = root_id_for_path(self.db_path)
+        avail = _check_root_file_access(self.db_path, spec=self.spec, observed_ever=bool(observed_roots.get(rid, False)))
+        if not avail:
+            return False, "not_present", {rid: False}
+        fp = _probe_sqlite_ro_accessible(self.db_path, self.busy_timeout_ms)
+        return True, fp, {rid: True}
+
     def _discover_domains_on_conn(
         self,
         src: sqlite3.Connection,
@@ -528,6 +698,8 @@ class CopilotCliAdapter:
                 raise
         except sqlite3.OperationalError as exc:
             raise SourceBusyError(f"Source DB busy during domain hydration ({type(exc).__name__})") from exc
+        except sqlite3.DatabaseError as exc:
+            raise SourceReadError(f"Source DB corrupt during domain hydration ({type(exc).__name__})") from exc
         finally:
             src.close()
 
@@ -779,6 +951,14 @@ class OpenCodeAdapter:
             return False, "not_present", {rid: False}
         return True, _sqlite_stat_fingerprint(self.db_path), {rid: True}
 
+    def probe_accessible(self, observed_roots: Mapping[str, bool]) -> tuple[bool, str, dict[str, bool]]:
+        rid = root_id_for_path(self.db_path)
+        avail = _check_root_file_access(self.db_path, spec=self.spec, observed_ever=bool(observed_roots.get(rid, False)))
+        if not avail:
+            return False, "not_present", {rid: False}
+        fp = _probe_sqlite_ro_accessible(self.db_path, self.busy_timeout_ms)
+        return True, fp, {rid: True}
+
     def _discover_domains_on_conn(
         self,
         src: sqlite3.Connection,
@@ -883,6 +1063,8 @@ class OpenCodeAdapter:
                 raise
         except sqlite3.OperationalError as exc:
             raise SourceBusyError(f"OpenCode DB busy during domain hydration ({type(exc).__name__})") from exc
+        except sqlite3.DatabaseError as exc:
+            raise SourceReadError(f"OpenCode DB corrupt during domain hydration ({type(exc).__name__})") from exc
         finally:
             src.close()
 
@@ -1392,11 +1574,50 @@ class VSCodeCopilotAdapter:
                 continue
             any_avail = True
             entries = self._enumerate_root_files(root_real, rid)
-            for item_key, _rel, _wsj, st in entries:
+            seen_wsj: set[tuple[str, ...]] = set()
+            for item_key, _rel, wsj_rel, st in entries:
                 h.update(f"{rid}:{item_key}:{st.st_dev}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}\n".encode("utf-8"))
+                if wsj_rel is not None and wsj_rel not in seen_wsj:
+                    seen_wsj.add(wsj_rel)
+                    _, wst = _verify_no_symlink_components(root_real, wsj_rel)
+                    h.update(f"{rid}:wsj:{'/'.join(wsj_rel)}:{wst.st_dev}:{wst.st_ino}:{wst.st_mtime_ns}:{wst.st_size}\n".encode("utf-8"))
         if not any_avail:
             return False, "not_present", root_av
         return True, h.hexdigest(), root_av
+
+    def probe_accessible(self, observed_roots: Mapping[str, bool]) -> tuple[bool, str, dict[str, bool]]:
+        root_av: dict[str, bool] = {}
+        h = hashlib.sha256()
+        any_avail = False
+        mutated = False
+        for root in self.roots:
+            rid = root_id_for_path(root)
+            avail, root_real = _check_root_directory_access(
+                root,
+                spec=self.spec,
+                observed_ever=bool(observed_roots.get(rid, False)),
+            )
+            root_av[rid] = avail
+            if not avail or root_real is None:
+                h.update(f"{rid}:absent\n".encode("utf-8"))
+                continue
+            any_avail = True
+            entries = self._enumerate_root_files(root_real, rid)
+            seen_wsj: set[tuple[str, ...]] = set()
+            for item_key, rel_parts, wsj_rel, st in entries:
+                if not _probe_verified_file_accessible(root_real, rel_parts, st, self.max_bytes):
+                    mutated = True
+                h.update(f"{rid}:{item_key}:{st.st_dev}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}\n".encode("utf-8"))
+                if wsj_rel is not None and wsj_rel not in seen_wsj:
+                    seen_wsj.add(wsj_rel)
+                    _, wst = _verify_no_symlink_components(root_real, wsj_rel)
+                    if not _probe_verified_file_accessible(root_real, wsj_rel, wst, min(self.max_bytes, 2 * 1024 * 1024)):
+                        mutated = True
+                    h.update(f"{rid}:wsj:{'/'.join(wsj_rel)}:{wst.st_dev}:{wst.st_ino}:{wst.st_mtime_ns}:{wst.st_size}\n".encode("utf-8"))
+        if not any_avail:
+            return False, "not_present", root_av
+        digest = f"mutated:{h.hexdigest()}" if mutated else h.hexdigest()
+        return True, digest, root_av
 
     def _read_workspace_repo(
         self,
@@ -1753,6 +1974,24 @@ class CodexAdapter:
             h.update(f"{item_key}:{st.st_dev}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}\n".encode("utf-8"))
         return True, h.hexdigest(), {rid: True}
 
+    def probe_accessible(self, observed_roots: Mapping[str, bool]) -> tuple[bool, str, dict[str, bool]]:
+        rid = root_id_for_path(self.root)
+        avail, root_real = _check_root_directory_access(
+            self.root,
+            spec=self.spec,
+            observed_ever=bool(observed_roots.get(rid, False)),
+        )
+        if not avail or root_real is None:
+            return False, "not_present", {rid: False}
+        h = hashlib.sha256()
+        mutated = False
+        for item_key, rel_parts, st in self._enumerate_rollouts(root_real, rid):
+            if not _probe_verified_file_accessible(root_real, rel_parts, st, self.max_bytes):
+                mutated = True
+            h.update(f"{item_key}:{st.st_dev}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}\n".encode("utf-8"))
+        digest = f"mutated:{h.hexdigest()}" if mutated else h.hexdigest()
+        return True, digest, {rid: True}
+
     def _parse_rollout(
         self,
         root_real: Path,
@@ -2090,6 +2329,24 @@ class ClaudeCodeAdapter:
         for item_key, _rel, st in self._enumerate_files(root_real, rid):
             h.update(f"{item_key}:{st.st_dev}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}\n".encode("utf-8"))
         return True, h.hexdigest(), {rid: True}
+
+    def probe_accessible(self, observed_roots: Mapping[str, bool]) -> tuple[bool, str, dict[str, bool]]:
+        rid = root_id_for_path(self.root)
+        avail, root_real = _check_root_directory_access(
+            self.root,
+            spec=self.spec,
+            observed_ever=bool(observed_roots.get(rid, False)),
+        )
+        if not avail or root_real is None:
+            return False, "not_present", {rid: False}
+        h = hashlib.sha256()
+        mutated = False
+        for item_key, rel_parts, st in self._enumerate_files(root_real, rid):
+            if not _probe_verified_file_accessible(root_real, rel_parts, st, self.max_bytes):
+                mutated = True
+            h.update(f"{item_key}:{st.st_dev}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}\n".encode("utf-8"))
+        digest = f"mutated:{h.hexdigest()}" if mutated else h.hexdigest()
+        return True, digest, {rid: True}
 
     def _parse_file(
         self,

@@ -543,17 +543,21 @@ class RawMemoryIndex:
             return False
         try:
             last_rec = float(meta.get("last_reconcile_epoch", "0"))
-            last_full = float(meta.get("last_full_hash_epoch", "0"))
         except ValueError:
             return False
         if (now - last_rec) >= self.reconcile_ttl_sec:
             return False
-        if (now - last_full) >= self.full_hash_reconcile_sec:
-            return False
 
         stored_states = {
-            str(r["source"]): (str(r["identity_sha256"]), str(r["stat_fingerprint"]), int(r["available"]))
-            for r in conn.execute("SELECT source, identity_sha256, stat_fingerprint, available FROM source_state").fetchall()
+            str(r["source"]): (
+                str(r["identity_sha256"]),
+                str(r["stat_fingerprint"]),
+                int(r["available"]),
+                float(r["last_full_hash_epoch"]),
+            )
+            for r in conn.execute(
+                "SELECT source, identity_sha256, stat_fingerprint, available, last_full_hash_epoch FROM source_state"
+            ).fetchall()
         }
         observed_roots = self._read_observed_roots(conn)
         active_adapters = self._active_adapters()
@@ -561,14 +565,17 @@ class RawMemoryIndex:
             return False
 
         for adapter in active_adapters:
+            prev = stored_states.get(adapter.name)
+            if prev is None:
+                return False
+            prev_id, prev_fp, prev_av, prev_full_ep = prev
+            if prev_av == 1 and (now - prev_full_ep) >= self.full_hash_reconcile_sec:
+                return False
             try:
                 avail, fp, _root_av = adapter.stat_fingerprint(observed_roots.get(adapter.name, {}))
             except SourceError:
                 return False
-            prev = stored_states.get(adapter.name)
-            if prev is None:
-                return False
-            if prev != (adapter.spec.identity_sha256(), fp, 1 if avail else 0):
+            if (prev_id, prev_fp, prev_av) != (adapter.spec.identity_sha256(), fp, 1 if avail else 0):
                 return False
         return True
 
@@ -856,24 +863,44 @@ class RawMemoryIndex:
 
                         config_changed = (ver_state == "exact_match") and (prev_cfg_fp != cfg_fp)
                         sources_identity_changed = (ver_state == "exact_match") and (prev_all_src_fp != all_src_fp)
-                        try:
-                            last_full_hash = float(meta.get("last_full_hash_epoch", "0"))
-                        except ValueError:
-                            last_full_hash = 0.0
-                        need_full_hash = (
+                        need_global_full = (
                             ver_state != "exact_match"
                             or config_changed
                             or force_sync
                             or was_dirty
-                            or (now - last_full_hash) >= self.full_hash_reconcile_sec
                         )
 
-                        # Load existing per-source state, roots, items, sessions, turns
-                        stored_source_ids = {
-                            str(r["source"]): str(r["identity_sha256"])
-                            for r in conn.execute("SELECT source, identity_sha256 FROM source_state").fetchall()
+                        # Load existing per-source state, roots, carriers, items, sessions, turns
+                        stored_source_states: dict[str, dict[str, Any]] = {
+                            str(r["source"]): {
+                                "identity_sha256": str(r["identity_sha256"]),
+                                "stat_fingerprint": str(r["stat_fingerprint"]),
+                                "available": int(r["available"]),
+                                "last_full_hash_epoch": float(r["last_full_hash_epoch"]),
+                            }
+                            for r in conn.execute(
+                                "SELECT source, identity_sha256, stat_fingerprint, available, last_full_hash_epoch FROM source_state"
+                            ).fetchall()
                         }
+                        stored_source_ids = {s: st["identity_sha256"] for s, st in stored_source_states.items()}
                         observed_roots = self._read_observed_roots(conn)
+
+                        stored_carriers_by_src: dict[str, list[str]] = {}
+                        for r in conn.execute("SELECT source, item_key FROM domain_carrier_items").fetchall():
+                            stored_carriers_by_src.setdefault(str(r["source"]), []).append(str(r["item_key"]))
+
+                        try:
+                            prev_meta_red_map: dict[str, int] = json.loads(meta.get("source_meta_redactions", "{}"))
+                            if not isinstance(prev_meta_red_map, dict):
+                                prev_meta_red_map = {}
+                        except json.JSONDecodeError:
+                            prev_meta_red_map = {}
+                        try:
+                            prev_meta_blk_map: dict[str, int] = json.loads(meta.get("source_meta_blocked", "{}"))
+                            if not isinstance(prev_meta_blk_map, dict):
+                                prev_meta_blk_map = {}
+                        except json.JSONDecodeError:
+                            prev_meta_blk_map = {}
 
                         existing_sessions_by_src: dict[str, dict[str, str]] = {}
                         for r in conn.execute("SELECT source, session_id, updated_at FROM indexed_sessions").fetchall():
@@ -909,21 +936,63 @@ class RawMemoryIndex:
                         active_names = {a.name for a in active_adapters}
                         disabled_pruned_sources = [s for s in stored_source_ids if s not in active_names]
 
-                        # Step 1: Read snapshots from ALL active adapters (fail closed if ANY fails!)
+                        # Step 1: Per-source stat short-circuit (probe + carrier check) or read snapshot.
+                        # Fail closed immediately if ANY active adapter probe or read fails!
                         snapshots: dict[str, SourceSnapshot] = {}
+                        short_circuited: dict[str, dict[str, Any]] = {}
                         per_src_ms: dict[str, float] = {}
                         src_identity_changed_map: dict[str, bool] = {}
 
                         for adapter in active_adapters:
-                            prev_sid_hash = stored_source_ids.get(adapter.name)
+                            prev_st = stored_source_states.get(adapter.name)
+                            prev_sid_hash = prev_st["identity_sha256"] if prev_st else None
                             cur_sid_hash = adapter.spec.identity_sha256()
                             this_src_changed = (prev_sid_hash is not None and prev_sid_hash != cur_sid_hash) or (
                                 prev_sid_hash is None and ver_state == "exact_match"
                             )
                             src_identity_changed_map[adapter.name] = this_src_changed
-                            want_full_for_src = need_full_hash or this_src_changed
+                            src_full_expired = (
+                                prev_st is None
+                                or (
+                                    prev_st["available"] == 1
+                                    and (now - prev_st["last_full_hash_epoch"]) >= self.full_hash_reconcile_sec
+                                )
+                            )
+                            meta_maps_seeded = (
+                                adapter.name in prev_meta_red_map
+                                and adapter.name in prev_meta_blk_map
+                            )
+                            can_try_short_circuit = (
+                                not need_global_full
+                                and not this_src_changed
+                                and not src_full_expired
+                                and prev_st is not None
+                                and prev_st["available"] == 1
+                                and meta_maps_seeded
+                            )
+
                             ts0 = time.perf_counter()
                             try:
+                                if can_try_short_circuit:
+                                    avail, live_fp, root_av = adapter.probe_accessible(observed_roots.get(adapter.name, {}))
+                                    if avail and live_fp == prev_st["stat_fingerprint"]:
+                                        s_carriers = stored_carriers_by_src.get(adapter.name, [])
+                                        s_doms = (
+                                            adapter.discover_domains_for_items(self.redaction_policy, s_carriers)
+                                            if s_carriers
+                                            else []
+                                        )
+                                        per_src_ms[adapter.name] = round((time.perf_counter() - ts0) * 1000.0, 2)
+                                        short_circuited[adapter.name] = {
+                                            "stat_fingerprint": live_fp,
+                                            "root_availability": root_av,
+                                            "discovered_domains": s_doms,
+                                            "carrier_item_keys": set(s_carriers),
+                                            "last_full_hash_epoch": prev_st["last_full_hash_epoch"],
+                                        }
+                                        continue
+
+                                want_full_for_src = need_global_full or this_src_changed or src_full_expired
                                 snap = adapter.read_snapshot(
                                     existing_sessions={} if this_src_changed else existing_sessions_by_src.get(adapter.name, {}),
                                     existing_turns={} if this_src_changed else existing_turns_by_src.get(adapter.name, {}),
@@ -954,10 +1023,12 @@ class RawMemoryIndex:
                             # Main transaction already rolled back; mark sync_dirty outside lock
                             pass
                         else:
-                            # Step 2: Cross-source private-domain union
+                            # Step 2: Cross-source private-domain union across scanned + short-circuited sources
                             union_domains: set[str] = set(self.config.extra_personal_domains)
                             for snap in snapshots.values():
                                 union_domains.update(snap.discovered_domains)
+                            for sc in short_circuited.values():
+                                union_domains.update(sc["discovered_domains"])
                             effective_domains = sorted(union_domains, key=lambda d: (-len(d), d))
                             dom_fp = personal_domains_fingerprint(effective_domains)
 
@@ -968,11 +1039,18 @@ class RawMemoryIndex:
                                 or domain_set_changed
                             )
 
-                            # Single-snapshot invariant: if global rebuild is needed and any adapter only fetched delta,
-                            # re-read a single full snapshot for that adapter BEFORE mutating cache tables!
+                            # Single-snapshot invariant + automatic escalation: if global rebuild is needed
+                            # (e.g., another source introduced a new private-domain marker), escalate ALL
+                            # short-circuited AND delta-only adapters to fresh full snapshots BEFORE mutating cache!
                             if force_global_rebuild:
                                 for adapter in active_adapters:
-                                    if snapshots[adapter.name].available and not snapshots[adapter.name].fetched_all:
+                                    was_sc = adapter.name in short_circuited
+                                    need_full_retry = was_sc or (
+                                        adapter.name in snapshots
+                                        and snapshots[adapter.name].available
+                                        and not snapshots[adapter.name].fetched_all
+                                    )
+                                    if need_full_retry:
                                         ts0 = time.perf_counter()
                                         try:
                                             snap_full = adapter.read_snapshot(
@@ -1000,6 +1078,7 @@ class RawMemoryIndex:
                                             break
                                         per_src_ms[adapter.name] = round((time.perf_counter() - ts0) * 1000.0, 2)
                                         snapshots[adapter.name] = snap_full
+                                        short_circuited.pop(adapter.name, None)
 
                                 if dirty_reason is None:
                                     union_domains = set(self.config.extra_personal_domains)
@@ -1011,6 +1090,8 @@ class RawMemoryIndex:
                         if dirty_reason is None:
                             # Step 3: Apply all mutations atomically inside BEGIN IMMEDIATE
                             self._effective_personal_domains = effective_domains
+                            new_meta_red_map: dict[str, int] = {}
+                            new_meta_blk_map: dict[str, int] = {}
 
                             if force_global_rebuild:
                                 conn.execute("DELETE FROM chunks_fts")
@@ -1039,19 +1120,44 @@ class RawMemoryIndex:
                                         self._delete_source_derived(conn, src_name)
                                         existing_turns_by_src.pop(src_name, None)
 
-                            # Always refresh domain_carrier_items unconditionally (catches carrier migration!)
-                            conn.execute("DELETE FROM domain_carrier_items")
-
-                            meta_blocked_add = 0
-                            meta_red_add = 0
                             total_updated_turns = 0
                             any_source_rebuilt = any(src_identity_changed_map.values())
+                            avail_full_epochs: list[float] = []
 
                             for adapter in active_adapters:
                                 src_name = adapter.name
-                                snap = snapshots[src_name]
                                 cur_sid_hash = adapter.spec.identity_sha256()
+
+                                # Short-circuited source: keep derived tables + carriers intact, update state only
+                                if src_name in short_circuited:
+                                    sc = short_circuited[src_name]
+                                    prev_full_ep = float(sc["last_full_hash_epoch"])
+                                    avail_full_epochs.append(prev_full_ep)
+                                    new_meta_red_map[src_name] = int(prev_meta_red_map.get(src_name, 0))
+                                    new_meta_blk_map[src_name] = int(prev_meta_blk_map.get(src_name, 0))
+                                    conn.execute(
+                                        """
+                                        INSERT OR REPLACE INTO source_state(
+                                            source, identity_sha256, mode, available, stat_fingerprint,
+                                            last_sync_status, last_sync_epoch, last_full_hash_epoch, last_sync_ms
+                                        ) VALUES (?, ?, ?, 1, ?, 'stat_noop', ?, ?, ?)
+                                        """,
+                                        (
+                                            src_name,
+                                            cur_sid_hash,
+                                            adapter.spec.mode,
+                                            sc["stat_fingerprint"],
+                                            now,
+                                            prev_full_ep,
+                                            per_src_ms.get(src_name, 0.0),
+                                        ),
+                                    )
+                                    continue
+
+                                snap = snapshots[src_name]
                                 src_full = force_global_rebuild or src_identity_changed_map[src_name]
+                                src_meta_red = 0
+                                src_meta_blk = 0
 
                                 # Update per-root observed_ever latches
                                 for rid, is_av in snap.root_availability.items():
@@ -1067,7 +1173,7 @@ class RawMemoryIndex:
                                         (src_name, rid, new_obs, 1 if is_av else 0),
                                     )
 
-                                # Replace source_items snapshot for this source
+                                # Replace source_items & domain_carrier_items unconditionally for this scanned source
                                 conn.execute("DELETE FROM source_items WHERE source = ?", (src_name,))
                                 if snap.items:
                                     conn.executemany(
@@ -1094,6 +1200,7 @@ class RawMemoryIndex:
                                         ],
                                     )
 
+                                conn.execute("DELETE FROM domain_carrier_items WHERE source = ?", (src_name,))
                                 if snap.carrier_item_keys:
                                     conn.executemany(
                                         "INSERT OR IGNORE INTO domain_carrier_items(source, item_key) VALUES (?, ?)",
@@ -1101,6 +1208,8 @@ class RawMemoryIndex:
                                     )
 
                                 if not snap.available:
+                                    new_meta_red_map[src_name] = 0
+                                    new_meta_blk_map[src_name] = 0
                                     conn.execute(
                                         """
                                         INSERT OR REPLACE INTO source_state(
@@ -1114,7 +1223,6 @@ class RawMemoryIndex:
 
                                 src_existing_turns = existing_turns_by_src.get(src_name, {})
                                 if not src_full:
-                                    # Prune deleted logical sessions for this source
                                     for sid in list(existing_sessions_by_src.get(src_name, {})):
                                         if sid not in snap.live_session_ids:
                                             for key in [k for k in src_existing_turns if k[0] == sid]:
@@ -1128,7 +1236,6 @@ class RawMemoryIndex:
                                                 "DELETE FROM indexed_sessions WHERE source = ? AND session_id = ?",
                                                 (src_name, sid),
                                             )
-                                    # Prune deleted turns inside surviving sessions
                                     for sid, tidx in [k for k in src_existing_turns if k not in snap.live_turn_keys]:
                                         self._delete_turn_derived(conn, src_name, sid, tidx)
                                         conn.execute(
@@ -1137,7 +1244,6 @@ class RawMemoryIndex:
                                         )
                                         src_existing_turns.pop((sid, tidx), None)
 
-                                # Upsert sanitized sessions (sanitize FULL session_name BEFORE truncating to 200 chars!)
                                 for s in snap.sessions:
                                     repo_c, r1, b1 = sanitize_and_verify_field(
                                         s.repository or "",
@@ -1159,10 +1265,10 @@ class RawMemoryIndex:
                                         policy=self.redaction_policy,
                                     )
                                     name_c = name_full if b3 else name_full[:MAX_SESSION_SUMMARY_CHARS]
-                                    meta_red_add += r1 + r2 + r3
+                                    src_meta_red += r1 + r2 + r3
                                     for b in (b1, b2, b3):
                                         if b:
-                                            meta_blocked_add += 1
+                                            src_meta_blk += 1
                                             print(f"[raw-memory] Gate-1 blocked metadata source={src_name} rule={b}", file=sys.stderr)
                                     conn.execute(
                                         """
@@ -1172,6 +1278,9 @@ class RawMemoryIndex:
                                         """,
                                         (src_name, s.session_id, s.item_key, repo_c, branch_c, name_c, s.created_at, s.updated_at),
                                     )
+
+                                new_meta_red_map[src_name] = src_meta_red
+                                new_meta_blk_map[src_name] = src_meta_blk
 
                                 src_updated_turns = 0
                                 for tr in snap.turns:
@@ -1188,6 +1297,14 @@ class RawMemoryIndex:
                                     )
                                     src_updated_turns += 1
                                     total_updated_turns += 1
+
+                                prev_src_full_ep = (
+                                    stored_source_states[src_name]["last_full_hash_epoch"]
+                                    if src_name in stored_source_states
+                                    else 0.0
+                                )
+                                new_src_full_ep = now if snap.fetched_all else prev_src_full_ep
+                                avail_full_epochs.append(new_src_full_ep)
 
                                 src_status = (
                                     "full_rebuild"
@@ -1208,7 +1325,7 @@ class RawMemoryIndex:
                                         snap.stat_fingerprint,
                                         src_status,
                                         now,
-                                        now if snap.fetched_all else float(meta.get("last_full_hash_epoch", "0")),
+                                        new_src_full_ep,
                                         per_src_ms.get(src_name, 0.0),
                                     ),
                                 )
@@ -1223,12 +1340,12 @@ class RawMemoryIndex:
                             agg = conn.execute(
                                 "SELECT COALESCE(SUM(redaction_count), 0) AS r_sum, COALESCE(SUM(blocked), 0) AS b_sum FROM turns_clean"
                             ).fetchone()
-                            total_red = int(agg["r_sum"]) + meta_red_add
-                            total_blk = int(agg["b_sum"]) + meta_blocked_add
+                            total_red = int(agg["r_sum"]) + sum(new_meta_red_map.values())
+                            total_blk = int(agg["b_sum"]) + sum(new_meta_blk_map.values())
 
                             prev_gen = int(meta.get("sync_generation", "0"))
                             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                            all_fetched = all((not s.available) or s.fetched_all for s in snapshots.values())
+                            min_full_epoch = min(avail_full_epochs) if avail_full_epochs else now
                             new_meta = {
                                 "schema_version": str(self.schema_version),
                                 "sanitizer_version": str(self.sanitizer_version),
@@ -1242,10 +1359,12 @@ class RawMemoryIndex:
                                 "sync_generation": str(prev_gen + 1),
                                 "personal_domains_sha256": dom_fp,
                                 "last_reconcile_epoch": f"{now:.3f}",
-                                "last_full_hash_epoch": f"{now:.3f}" if all_fetched else meta.get("last_full_hash_epoch", "0"),
+                                "last_full_hash_epoch": f"{min_full_epoch:.3f}",
                                 "last_sync_ms": str(elapsed_ms),
                                 "total_redactions": str(total_red),
                                 "blocked_fields": str(total_blk),
+                                "source_meta_redactions": json.dumps(new_meta_red_map, sort_keys=True),
+                                "source_meta_blocked": json.dumps(new_meta_blk_map, sort_keys=True),
                             }
                             conn.executemany(
                                 "INSERT OR REPLACE INTO index_meta(key, value) VALUES (?, ?)",

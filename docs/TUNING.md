@@ -78,8 +78,8 @@ To preserve privacy on upgrades, only **`copilot-cli`** is enabled by default. A
 
 | JSON Key | Environment Variable | Default | Clamped Range | Auto-Rebuild | Trade-Offs |
 | --- | --- | --- | --- | --- | --- |
-| `reconcile_ttl_sec` | `RAW_MEMORY_RECONCILE_TTL_SEC` | `60.0` | `0.0 .. 3600.0` | No | Advisory fast-path cache freshness window when `session-store.db` file stats are unchanged. Lower (`5..15`) for near-instant visibility of concurrent sessions; higher (`120..300`) to minimize stat/sync overhead. |
-| `full_hash_reconcile_sec` | `RAW_MEMORY_FULL_HASH_RECONCILE_SEC` | `300.0` | `0.0 .. 86400.0` | No | Interval for streaming SHA-256 checks across all turns (catches rare same-length in-place edits). Raise on very large histories (>20k turns) if needed. |
+| `reconcile_ttl_sec` | `RAW_MEMORY_RECONCILE_TTL_SEC` | `60.0` | `0.0 .. 3600.0` | No | Advisory fast-path freshness window when all active sources' change signatures are unchanged (`fresh_noop`). When one source changes (e.g. a new `copilot-cli` turn), unmodified sources short-circuit per source (`stat_noop`) using O(1) SQLite header/WAL change-counter signatures + lock/1-byte read probes until their `full_hash_reconcile_sec` window expires. |
+| `full_hash_reconcile_sec` | `RAW_MEMORY_FULL_HASH_RECONCILE_SEC` | `300.0` | `0.0 .. 86400.0` | No | Per-source interval for full content-hash verification (bypasses per-source `stat_noop` short-circuiting). Set to `0` to disable `stat_noop` entirely when strict full-scan-every-sync is preferred; raise (e.g. `900..3600`) when indexing large unmodified stores such as a 300+ MB `opencode.db` to reduce periodic full scans. |
 | `cache_busy_timeout_ms` | `RAW_MEMORY_CACHE_BUSY_TIMEOUT_MS` | `5000` | `50 .. 60000` | No | Wait budget when another MCP server instance holds the cache write lock. |
 | `source_busy_timeout_ms` | `RAW_MEMORY_SOURCE_BUSY_TIMEOUT_MS` | `2000` | `50 .. 30000` | No | Wait budget when reading `session-store.db`; keep modest so queries degrade quickly rather than hanging on busy writers. |
 
