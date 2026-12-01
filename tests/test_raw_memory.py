@@ -1576,9 +1576,11 @@ class TestRawMemorySuite(unittest.TestCase):
                 sddl = sddl_lines[-1]
                 self.assertIn("D:P", sddl)
                 aces = re.findall(r"\([^)]*\)", sddl)
-                self.assertTrue(aces)
+                self.assertEqual(len(aces), 1, f"Expected strictly 1 owner-only ACE, got {aces} in {sddl}")
+                # Windows SDDL canonicalizes RID-500 (built-in local admin, e.g. GitHub windows-latest runneradmin) as 'LA'
+                allowed_trustees = {sid, "LA"} if sid.endswith("-500") else {sid}
                 for ace in aces:
-                    self.assertEqual(ace.strip("()").split(";")[-1], sid)
+                    self.assertIn(ace.strip("()").split(";")[-1], allowed_trustees)
 
     def test_20_installer_v112_r2_tools_noclobber_symlink_brackets_and_errors(self) -> None:
         base = self.root / "v112_r2"
