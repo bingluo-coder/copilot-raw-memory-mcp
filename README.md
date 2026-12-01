@@ -68,7 +68,7 @@ Local single-machine stores (strictly read-only):
 ### 1. Clone and Run Tests
 
 ```bash
-git clone <your-repo-url> copilot-raw-memory-mcp
+git clone https://github.com/bingluo-coder/copilot-raw-memory-mcp.git
 cd copilot-raw-memory-mcp
 
 # Run unit + end-to-end integration tests
