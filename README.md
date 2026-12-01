@@ -90,8 +90,9 @@ python install.py --sources copilot-cli,opencode,vscode-copilot,codex
 ```
 
 `install.py` automatically:
-- Creates a timestamped (`0600` on POSIX) backup of `~/.copilot/mcp-config.json` before atomically updating it under an advisory lockfile.
-- Preserves **all** existing MCP server entries and existing custom `RAW_MEMORY_*` env vars on upgrade.
+- Acquires an OS kernel handle-backed exclusive lock (`mcp-config.json.k.lock` via `LockFileEx` on Windows / `flock` on POSIX, failing closed if a legacy `.lock` exists) held continuously from read through post-replace SHA-256 verification.
+- Creates private-from-creation bounded backups (retaining at most the 3 newest `mcp-config.json.bak.*` files; `0600` on POSIX, Windows `CreateFileW` protected owner-only DACL) before atomically updating `mcp-config.json` (with atomic no-clobber on first install).
+- Preserves **all** existing sibling MCP servers, existing custom `RAW_MEMORY_*` env vars, and any explicit `tools` allowlist (including `[]`; fails closed on malformed `tools`) on upgrade, while redacting all `env`/`headers` values in `--dry-run` previews.
 - Sets `RAW_MEMORY_CACHE_DIR` to `~/.copilot/raw-memory/cache` so your cloned git working tree stays clean.
 - Installs `skills/raw-memory-recall/SKILL.md` (pass `--no-skill` to skip).
 
@@ -99,7 +100,7 @@ python install.py --sources copilot-cli,opencode,vscode-copilot,codex
 
 | Flag | Description |
 | --- | --- |
-| `--dry-run` | Preview planned changes without writing or deleting any files |
+| `--dry-run` | Preview redacted planned changes (never echoes `env`/`headers` values) without writing or deleting any files |
 | `--sources <list>` | Opt in to local sources (e.g. `copilot-cli,opencode,vscode-copilot,codex` or `copilot-cli,opencode:auto`) |
 | `--copy` | Install standalone copies of runtime files into `~/.copilot/raw-memory/` (or `--install-dir <path>`) |
 | `--no-skill` | Skip installing or uninstalling `SKILL.md` |
@@ -108,6 +109,7 @@ python install.py --sources copilot-cli,opencode,vscode-copilot,codex
 | `--skill-dir <path>` | Override base Copilot skills directory |
 | `--cache-dir <path>` | Override rebuildable cache directory |
 | `--python <path>` | Override Python executable recorded in `mcp-config.json` (validated `>= 3.10` + FTS5) |
+| `--lock-timeout <sec>` | Seconds to wait for the canonical `<target>.k.lock` OS kernel lock (default `2.0`) |
 | `--uninstall` | Remove `raw-memory` from `mcp-config.json` and remove the companion skill |
 
 ### 3. Restart Copilot & Verify

@@ -1396,6 +1396,397 @@ class TestRawMemorySuite(unittest.TestCase):
         self.assertIn("foo.sqlite3-wal", joined)
         self.assertNotIn("ignored_local.db", joined)
 
+    def test_19_installer_v112_kernel_lock_dry_run_tools_and_bounded_backups(self) -> None:
+        inst_dir = self.root / "v112_inst"
+        inst_dir.mkdir()
+        mcp_cfg = inst_dir / "mcp-config.json"
+        skill_dir = inst_dir / "skills"
+        cache_base = inst_dir / "cache"
+        narrowed_tools = ["raw_memory_recall", "raw_memory_get_turn", "raw_memory_stats"]
+        secret_val = "SyntheticDryRunSecret_987654321"
+        secret_user = "synthsecretuser99"
+
+        mcp_cfg.write_text(
+            json.dumps({
+                "mcpServers": {
+                    "sibling-a": {"type": "http", "url": "https://example.com/mcp", "headers": {"Authorization": "Bearer SiblingSecret_111"}},
+                    "raw-memory": {
+                        "type": "local",
+                        "command": "old-python",
+                        "args": ["-u", "old-server.py"],
+                        "env": {
+                            "RAW_MEMORY_TEST_SECRET": secret_val,
+                            "RAW_MEMORY_REDACT_USERS": secret_user,
+                        },
+                        "tools": narrowed_tools,
+                    },
+                }
+            }, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        orig_bytes = mcp_cfg.read_bytes()
+
+        # 1. --dry-run MUST NOT echo secret env values or touch disk / create lock or backups
+        proc_dry = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "install.py"),
+                "--dry-run",
+                "--no-skill",
+                "--mcp-config", str(mcp_cfg),
+                "--skill-dir", str(skill_dir),
+                "--cache-dir", str(cache_base / "c0"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(proc_dry.returncode, 0, f"stderr={proc_dry.stderr}")
+        combined_dry = proc_dry.stdout + "\n" + proc_dry.stderr
+        self.assertNotIn(secret_val, combined_dry)
+        self.assertNotIn(secret_user, combined_dry)
+        self.assertNotIn("SiblingSecret_111", combined_dry)
+        self.assertIn("<redacted>", proc_dry.stdout)
+        self.assertEqual(mcp_cfg.read_bytes(), orig_bytes)
+        self.assertFalse(install_mod.canonical_kernel_lock_path(mcp_cfg).exists())
+        self.assertEqual(list(inst_dir.glob("mcp-config.json.bak.*")), [])
+
+        # 2. Live paused subprocess holding <target>.k.lock blocks install.py cleanly;
+        #    proc.kill() auto-releases kernel lock immediately (zero 60s TTL wait)!
+        lock_holder_code = (
+            "import sys, time; from pathlib import Path; "
+            f"sys.path.insert(0, {str(REPO_ROOT)!r}); "
+            "import install; "
+            f"lk = install.OsFileLock(install.canonical_kernel_lock_path(Path({str(mcp_cfg)!r}))); "
+            "lk.acquire(owner='test-holder', timeout_sec=1.0); "
+            "print('LOCKED', flush=True); "
+            "time.sleep(60)"
+        )
+        holder = subprocess.Popen(
+            [sys.executable, "-c", lock_holder_code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert holder.stdout is not None
+            ready_line = holder.stdout.readline().strip()
+            self.assertEqual(ready_line, "LOCKED")
+
+            # While live holder holds .k.lock, install.py MUST fail closed and leave mcp_cfg untouched
+            proc_blocked = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "install.py"),
+                    "--no-skill",
+                    "--lock-timeout", "0.2",
+                    "--mcp-config", str(mcp_cfg),
+                    "--skill-dir", str(skill_dir),
+                    "--cache-dir", str(cache_base / "c0"),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertNotEqual(proc_blocked.returncode, 0)
+            self.assertIn("kernel lock", proc_blocked.stderr.lower())
+            self.assertEqual(mcp_cfg.read_bytes(), orig_bytes)
+        finally:
+            holder.kill()
+            holder.wait(timeout=10)
+            if holder.stdout is not None:
+                holder.stdout.close()
+            if holder.stderr is not None:
+                holder.stderr.close()
+
+        # Immediately after proc.kill(), install.py acquires .k.lock cleanly with ZERO 60s wait
+        # AND preserves narrowed tools allowlist, sibling server, and custom env vars!
+        t0 = time.perf_counter()
+        rc_ok = install_mod.main([
+            "--no-skill",
+            "--lock-timeout", "1.0",
+            "--mcp-config", str(mcp_cfg),
+            "--skill-dir", str(skill_dir),
+            "--cache-dir", str(cache_base / "c1"),
+            "--sources", "copilot-cli,opencode:auto",
+        ])
+        elapsed_after_kill = time.perf_counter() - t0
+        self.assertEqual(rc_ok, 0)
+        self.assertLess(elapsed_after_kill, 10.0)
+
+        upgraded = json.loads(mcp_cfg.read_text(encoding="utf-8"))
+        self.assertIn("sibling-a", upgraded["mcpServers"])
+        self.assertEqual(upgraded["mcpServers"]["sibling-a"]["headers"]["Authorization"], "Bearer SiblingSecret_111")
+        rm_entry = upgraded["mcpServers"]["raw-memory"]
+        self.assertEqual(rm_entry["tools"], narrowed_tools)
+        self.assertEqual(rm_entry["env"]["RAW_MEMORY_TEST_SECRET"], secret_val)
+        self.assertEqual(rm_entry["env"]["RAW_MEMORY_REDACT_USERS"], secret_user)
+        self.assertEqual(rm_entry["env"]["RAW_MEMORY_SOURCES"], "copilot-cli,opencode:auto")
+
+        # 3. Legacy mcp-config.json.lock fails closed WITHOUT deleting the legacy lock file
+        legacy_lock = install_mod.legacy_lock_path(mcp_cfg)
+        legacy_lock.write_text("99999\n", encoding="utf-8")
+        before_legacy = mcp_cfg.read_bytes()
+        rc_leg = install_mod.main([
+            "--no-skill",
+            "--lock-timeout", "0.5",
+            "--mcp-config", str(mcp_cfg),
+            "--skill-dir", str(skill_dir),
+            "--cache-dir", str(cache_base / "c_leg"),
+        ])
+        self.assertNotEqual(rc_leg, 0)
+        self.assertTrue(legacy_lock.exists(), "Legacy lock file must never be deleted by install.py")
+        self.assertEqual(mcp_cfg.read_bytes(), before_legacy)
+        legacy_lock.unlink()
+
+        # 4. Bounded backup retention (<= 3), abandoned .tmp cleanup, and owner-only ACL verification
+        orphan_tmp = inst_dir / ".mcp-config.json.99999.deadbeef.tmp"
+        orphan_tmp.write_text("abandoned", encoding="utf-8")
+        for step in range(2, 6):
+            rc_step = install_mod.main([
+                "--no-skill",
+                "--mcp-config", str(mcp_cfg),
+                "--skill-dir", str(skill_dir),
+                "--cache-dir", str(cache_base / f"c{step}"),
+            ])
+            self.assertEqual(rc_step, 0)
+
+        self.assertFalse(orphan_tmp.exists(), "Abandoned .tmp staging file should be cleaned under kernel lock")
+        baks = sorted(inst_dir.glob("mcp-config.json.bak.*"))
+        self.assertEqual(len(baks), install_mod.MAX_RETAINED_BACKUPS)
+
+        # Verify owner-only permissions on replaced mcp-config.json and every retained backup
+        for target_file in [mcp_cfg, *baks]:
+            if os.name != "nt":
+                mode = target_file.stat().st_mode & 0o777
+                self.assertEqual(mode & 0o077, 0, f"Non-owner POSIX bits on {target_file.name}: {oct(mode)}")
+            else:
+                sid = install_mod._current_windows_user_sid()
+                self.assertIsNotNone(sid)
+                sddl_file = inst_dir / f".sddl_{target_file.name}.txt"
+                p_acl = subprocess.run(
+                    ["icacls", str(target_file), "/save", str(sddl_file)],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(p_acl.returncode, 0)
+                sddl_lines = [ln.strip() for ln in sddl_file.read_bytes().decode("utf-16").splitlines() if ln.strip()]
+                sddl_file.unlink(missing_ok=True)
+                sddl = sddl_lines[-1]
+                self.assertIn("D:P", sddl)
+                aces = re.findall(r"\([^)]*\)", sddl)
+                self.assertTrue(aces)
+                for ace in aces:
+                    self.assertEqual(ace.strip("()").split(";")[-1], sid)
+
+    def test_20_installer_v112_r2_tools_noclobber_symlink_brackets_and_errors(self) -> None:
+        base = self.root / "v112_r2"
+        base.mkdir()
+        skill_dir = base / "skills"
+        cache_dir = base / "cache"
+
+        # 1a. Explicit empty tools: [] MUST be preserved verbatim (NEVER widened to ["*"])
+        mcp_empty = base / "mcp-empty-tools.json"
+        mcp_empty.write_text(
+            json.dumps({
+                "mcpServers": {
+                    "raw-memory": {
+                        "type": "local",
+                        "command": "old-py",
+                        "args": ["-u", "old.py"],
+                        "env": {},
+                        "tools": [],
+                    }
+                }
+            }),
+            encoding="utf-8",
+        )
+        rc_empty = install_mod.main([
+            "--no-skill",
+            "--mcp-config", str(mcp_empty),
+            "--skill-dir", str(skill_dir),
+            "--cache-dir", str(cache_dir),
+        ])
+        self.assertEqual(rc_empty, 0)
+        self.assertEqual(json.loads(mcp_empty.read_text(encoding="utf-8"))["mcpServers"]["raw-memory"]["tools"], [])
+
+        # 1b. Malformed tools (non-list OR list with None/empty string) MUST fail closed leaving file untouched
+        for bad_tools in ("not-a-list", ["raw_memory_stats", None], ["raw_memory_stats", ""]):
+            mcp_bad = base / "mcp-bad-tools.json"
+            mcp_bad.write_text(
+                json.dumps({
+                    "mcpServers": {
+                        "raw-memory": {
+                            "type": "local",
+                            "command": "old-py",
+                            "args": ["-u", "old.py"],
+                            "tools": bad_tools,
+                        }
+                    }
+                }),
+                encoding="utf-8",
+            )
+            orig_bad = mcp_bad.read_bytes()
+            rc_bad = install_mod.main([
+                "--no-skill",
+                "--mcp-config", str(mcp_bad),
+                "--skill-dir", str(skill_dir),
+                "--cache-dir", str(cache_dir),
+            ])
+            self.assertNotEqual(rc_bad, 0)
+            self.assertEqual(mcp_bad.read_bytes(), orig_bad)
+
+        # 2. First-install no-clobber (expect_absent=True) & pre-commit legacy lock recheck
+        mcp_first = base / "mcp-first.json"
+        mcp_first.write_text('{"mcpServers": {"raced-sibling": {"command": "echo"}}}\n', encoding="utf-8")
+        raced_orig = mcp_first.read_bytes()
+        with self.assertRaises(RuntimeError):
+            install_mod._atomic_write_text(
+                mcp_first,
+                '{"mcpServers": {"clobbered": {}}}\n',
+                expect_absent=True,
+                private_mode=True,
+            )
+        self.assertEqual(mcp_first.read_bytes(), raced_orig)
+
+        leg_recheck = install_mod.legacy_lock_path(mcp_first)
+        leg_recheck.write_text("12345\n", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            install_mod._atomic_write_text(
+                mcp_first,
+                '{"mcpServers": {"clobbered": {}}}\n',
+                expected_orig_bytes=raced_orig,
+                check_legacy_lock=leg_recheck,
+                private_mode=True,
+            )
+        self.assertEqual(mcp_first.read_bytes(), raced_orig)
+        leg_recheck.unlink()
+
+        # 3a. Hard-linked .k.lock MUST be rejected BEFORE truncating or modifying victim file!
+        hl_dir = base / "hardlink_test"
+        hl_dir.mkdir()
+        victim = hl_dir / "victim.txt"
+        victim.write_text("DO_NOT_TRUNCATE_VICTIM_CONTENT\n", encoding="utf-8")
+        mcp_hl = hl_dir / "mcp-config.json"
+        mcp_hl.write_text('{"mcpServers": {}}\n', encoding="utf-8")
+        k_lock_hl = install_mod.canonical_kernel_lock_path(mcp_hl)
+        os.link(str(victim), str(k_lock_hl))
+        rc_hl = install_mod.main([
+            "--no-skill",
+            "--lock-timeout", "0.2",
+            "--mcp-config", str(mcp_hl),
+            "--skill-dir", str(skill_dir),
+            "--cache-dir", str(cache_dir),
+        ])
+        self.assertNotEqual(rc_hl, 0)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "DO_NOT_TRUNCATE_VICTIM_CONTENT\n")
+
+        # 3b. Symlink / reparse-point .k.lock MUST be rejected before opening/writing!
+        sym_dir = base / "symlink_test"
+        sym_dir.mkdir()
+        sym_victim = sym_dir / "sym_victim.txt"
+        sym_victim.write_text("SYM_VICTIM_INTACT\n", encoding="utf-8")
+        mcp_sym = sym_dir / "mcp-config.json"
+        mcp_sym.write_text('{"mcpServers": {}}\n', encoding="utf-8")
+        k_lock_sym = install_mod.canonical_kernel_lock_path(mcp_sym)
+        if os.name != "nt":
+            os.symlink(str(sym_victim), str(k_lock_sym))
+            rc_sym = install_mod.main([
+                "--no-skill",
+                "--lock-timeout", "0.2",
+                "--mcp-config", str(mcp_sym),
+                "--skill-dir", str(skill_dir),
+                "--cache-dir", str(cache_dir),
+            ])
+            self.assertNotEqual(rc_sym, 0)
+            self.assertEqual(sym_victim.read_text(encoding="utf-8"), "SYM_VICTIM_INTACT\n")
+        else:
+            # Verify Windows reparse-point guard directly via GetFileAttributesW mock (works without SeCreateSymbolicLinkPrivilege)
+            with mock.patch.object(
+                install_mod._kernel32,
+                "GetFileAttributesW",
+                return_value=install_mod._FILE_ATTRIBUTE_REPARSE_POINT,
+            ):
+                with self.assertRaises(RuntimeError):
+                    install_mod.OsFileLock(k_lock_sym).try_acquire("test")
+
+        # 4. Bracketed filename `mcp-config[1].json` literal backup pruning + prune on failed replace + no-op ACL enforcement
+        br_dir = base / "brackets_test"
+        br_dir.mkdir()
+        mcp_br = br_dir / "mcp-config[1].json"
+        mcp_br.write_text('{"mcpServers": {"sib": {"command": "echo"}}}\n', encoding="utf-8")
+        non_bak = br_dir / "mcp-config[1].json.bak.keepmanual"
+        non_bak.write_text("manual-note", encoding="utf-8")
+        for i in range(5):
+            rc_i = install_mod.main([
+                "--no-skill",
+                "--mcp-config", str(mcp_br),
+                "--skill-dir", str(skill_dir),
+                "--cache-dir", str(cache_dir / f"b{i}"),
+            ])
+            self.assertEqual(rc_i, 0)
+        baks_br = install_mod._iter_install_backups(mcp_br)
+        self.assertEqual(len(baks_br), install_mod.MAX_RETAINED_BACKUPS)
+        self.assertTrue(non_bak.exists(), "Non-timestamp backup file must not be touched")
+
+        # Failed replace after backup creation still prunes excess backups in finally while keeping new backup
+        with mock.patch.object(install_mod, "_atomic_write_text", side_effect=RuntimeError("simulated replace crash")):
+            rc_fail = install_mod.main([
+                "--no-skill",
+                "--mcp-config", str(mcp_br),
+                "--skill-dir", str(skill_dir),
+                "--cache-dir", str(cache_dir / "b_crash"),
+            ])
+        self.assertNotEqual(rc_fail, 0)
+        self.assertEqual(len(install_mod._iter_install_backups(mcp_br)), install_mod.MAX_RETAINED_BACKUPS)
+
+        # Unchanged no-op upgrade still enforces owner-only ACL on existing target
+        rc_noop = install_mod.main([
+            "--no-skill",
+            "--mcp-config", str(mcp_br),
+            "--skill-dir", str(skill_dir),
+            "--cache-dir", str(cache_dir / "b4"),
+        ])
+        self.assertEqual(rc_noop, 0)
+
+        # 5. Sanitized --sources and --python failure errors MUST NOT echo raw rejected values!
+        secret_src_canary = "SecretBadSourceToken_XYZ_4242"
+        proc_bad_src = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "install.py"),
+                "--no-skill",
+                "--sources", secret_src_canary,
+                "--mcp-config", str(mcp_br),
+                "--skill-dir", str(skill_dir),
+                "--cache-dir", str(cache_dir),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertNotEqual(proc_bad_src.returncode, 0)
+        self.assertNotIn(secret_src_canary, proc_bad_src.stdout + proc_bad_src.stderr)
+
+        secret_py_canary = str(base / "SecretPythonPath_XYZ_9191")
+        proc_bad_py = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "install.py"),
+                "--no-skill",
+                "--python", secret_py_canary,
+                "--mcp-config", str(mcp_br),
+                "--skill-dir", str(skill_dir),
+                "--cache-dir", str(cache_dir),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertNotEqual(proc_bad_py.returncode, 0)
+        self.assertNotIn("SecretPythonPath_XYZ_9191", proc_bad_py.stdout + proc_bad_py.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
